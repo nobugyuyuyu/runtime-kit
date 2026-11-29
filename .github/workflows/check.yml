@@ -29,7 +29,9 @@ jobs:
         run: |
           sudo sh deploy/setup.sh
           sudo /usr/bin/python3 - <<'PY'
+          import grp
           import json
+          import stat
           from pathlib import Path
           path = Path('/var/lib/runtime-kit/account/state.json')
           state = json.loads(path.read_text())
@@ -37,13 +39,23 @@ jobs:
           assert not state['positions'] and not state['events']
           state['balance'] = 399.25
           path.write_text(json.dumps(state))
+          config = Path('/etc/runtime-kit/feishu.json')
+          assert json.loads(config.read_text()) == {'webhook_url': '', 'secret': ''}
+          assert stat.S_IMODE(config.stat().st_mode) == 0o640
+          assert config.stat().st_uid == 0
+          assert config.stat().st_gid == grp.getgrnam('runtime-kit').gr_gid
+          assert stat.S_IMODE(config.parent.stat().st_mode) == 0o750
+          config.write_text(json.dumps({'webhook_url': '', 'secret': 'offline-preservation-test'}))
           PY
+          sudo -u runtime-kit /usr/bin/python3 -c "import sys; sys.path.insert(0, '/opt/runtime-kit'); import feishu_notify; assert feishu_notify.load_config('/etc/runtime-kit/feishu.json', environ={}) is None"
           sudo sh deploy/setup.sh
           sudo /usr/bin/python3 - <<'PY'
           import json
           from pathlib import Path
           state = json.loads(Path('/var/lib/runtime-kit/account/state.json').read_text())
           assert state['balance'] == 399.25 and state['runStatus'] == 'PAUSED'
+          config = json.loads(Path('/etc/runtime-kit/feishu.json').read_text())
+          assert config['secret'] == 'offline-preservation-test'
           PY
           if systemctl is-active --quiet runtime-kit.service; then exit 1; fi
           if systemctl is-enabled --quiet runtime-kit.service; then exit 1; fi

@@ -27,6 +27,9 @@
 # Credentials and local configuration.
 .env
 .env.*
+feishu.json
+feishu-delivery.json
+feishu-*.private.json
 *.pem
 *.key
 *.p12

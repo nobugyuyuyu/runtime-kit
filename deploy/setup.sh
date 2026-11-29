@@ -36,9 +36,13 @@ esac
 getent group runtime-kit >/dev/null
 install -d -o root -g root -m 0755 /opt/runtime-kit
 install -d -o runtime-kit -g runtime-kit -m 0700 /var/lib/runtime-kit
-for file in strategy_v82.py terminal_view.py request_limits.py; do
+for file in strategy_v82.py terminal_view.py request_limits.py feishu_notify.py; do
     install -o root -g root -m 0644 "$SOURCE/$file" "/opt/runtime-kit/$file"
 done
+install -d -o root -g runtime-kit -m 0750 /etc/runtime-kit
+if [ ! -e /etc/runtime-kit/feishu.json ]; then
+    install -o root -g runtime-kit -m 0640 "$SOURCE/deploy/feishu.example.json" /etc/runtime-kit/feishu.json
+fi
 if [ ! -e /var/lib/runtime-kit/account ]; then
     runuser -u runtime-kit -- /usr/bin/python3 -B /opt/runtime-kit/strategy_v82.py init --data-dir /var/lib/runtime-kit/account
 else

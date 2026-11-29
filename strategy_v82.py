@@ -26,6 +26,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import terminal_view
+import feishu_notify
 from request_limits import RequestLimits
 
 
@@ -1058,13 +1059,13 @@ def request_pause(root, timeout=90):
             time.sleep(0.2)
 
 
-def run_account(root, once=False, collector_factory=BinancePublic, output_format="table"):
+def run_account(root, once=False, collector_factory=BinancePublic, output_format="table", feishu_config=None):
     load_state(root)
     stop = threading.Event()
     previous_handlers = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous_handlers[sig] = signal.signal(sig, lambda *_: stop.set())
-    collector = None
+    collector, notifier = None, None
     try:
         with file_lock(root / ".writer.lock"):
             state = load_state(root)
@@ -1084,6 +1085,8 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
             def stopped():
                 return stop.is_set() or request.exists()
             try:
+                notifier = feishu_notify.FeishuNotifier(root, state["accountId"], save_json, feishu_config)
+                notifier.start()
                 collector = collector_factory()
                 if isinstance(collector, BinancePublic):
                     collector.stopped = stopped
@@ -1097,8 +1100,12 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                                                  completedAt=now_ms(), freeDiskBytes=free)
                     if isinstance(collector, BinancePublic):
                         next_state["runtime"]["api"] = collector.limits.snapshot()
+                    notifier.stage(next_state, result)
+                    next_state["runtime"]["feishuEnabled"] = notifier.enabled
+                    next_state["runtime"]["feishuLocalError"] = notifier.last_log
                     commit_state(root, next_state)
                     state = next_state
+                    notifier.wake.set()
                     # Only committed events are printed. Archives are referenced by state.json.
                     snapshot = {k: result["summary"][k] for k in
                                 ("time", "localTime", "balance", "equity", "positions", "floatingPnl", "margin", "reservedRisk")
@@ -1117,6 +1124,8 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                         stop.wait(min(0.25, max(0, deadline - time.monotonic())))
                     # Overruns skip missed intervals; never overlap or replay checks.
             finally:
+                if notifier:
+                    notifier.close()
                 # A replace may succeed before directory fsync or log output fails.
                 # Reload the published version rather than overwrite it with an old cycle.
                 state = load_state(root)
@@ -1134,10 +1143,11 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="V8.2 PAPER_ONLY strategy. No real orders, no automatic start.")
-    parser.add_argument("command", choices=("init", "status", "run", "pause", "events"))
+    parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Terminal tables by default; json keeps machine-readable output")
+    parser.add_argument("--feishu-config", type=Path, help="Optional private webhook JSON; otherwise use FEISHU_CONFIG")
     args = parser.parse_args(argv)
     root = args.data_dir.expanduser().resolve()
     if args.once and args.command != "run":
@@ -1148,7 +1158,21 @@ def main(argv=None):
             payload = dict(accountId=state["accountId"], status="PAUSED", balance=state["balance"], dataDir=str(root))
             print(json_text(payload) if args.format == "json" else terminal_view.format_receipt(payload))
         elif args.command == "run":
-            run_account(root, args.once, output_format=args.format)
+            run_account(root, args.once, output_format=args.format, feishu_config=args.feishu_config)
+        elif args.command == "notify-test":
+            config = feishu_notify.load_config(args.feishu_config)
+            if config is None:
+                raise ValueError("Feishu webhook is not configured")
+            state, timestamp = load_state(root), now_ms()
+            snapshot = saved_status_snapshot(state, timestamp) or dict(time=timestamp, balance=state["balance"],
+                                                                      **totals(state, state["lastQuotes"], timestamp))
+            event = dict(id=str(uuid.uuid4()), type="TEST", time=timestamp, accountId=state["accountId"])
+            client = feishu_notify.FeishuClient(config)
+            for index, part in enumerate(feishu_notify.split_message(feishu_notify.format_message(event, snapshot, state["initialBalance"]), event["id"])):
+                if index:
+                    time.sleep(1.1)
+                client.send(part)
+            print("Feishu test message accepted; no trade executed and no account data changed.")
         elif args.command == "pause":
             state = request_pause(root)
             payload = dict(status="PAUSED", positionCount=len(state["positions"]), liquidated=False)
@@ -1169,6 +1193,7 @@ def main(argv=None):
                            balance=state["balance"], lastScanAt=state["lastScanAt"],
                            pauseRequested=(root / "pause-request.json").exists(),
                            runtime=state.get("runtime"), eventHistoryDropped=state.get("eventHistoryDropped", 0),
+                           feishu=feishu_notify.delivery_status(root, state),
                            quoteNotice="Saved quotes only; missing/stale valuation is null, not zero",
                            checkedAt=checked_at, savedSnapshot=saved_status_snapshot(state, checked_at),
                            **totals(state, state["lastQuotes"], checked_at))

@@ -91,3 +91,74 @@ The separate `deploy/runtime-kit.service` is an optional USER-service template
 for a checkout in `~/runtime-kit`. Use only one service variant. User services
 need `loginctl enable-linger USER` for operation after logout; some user-manager
 resource limits require cgroup delegation. The system service is recommended.
+
+## Feishu Notifications (Optional)
+
+Create a custom robot in a private Feishu group that contains only the intended
+recipients: group Settings -> Group Bots -> Add Bot -> Custom Bot. Everyone in
+the group can see the account details. Enable signature verification (recommended)
+and copy its webhook URL and signing secret. If you use keyword verification,
+set the keyword to `模拟交易`. No app ID, model, Feishu client, CLI or Python
+package is required on the server. Official guide:
+https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot
+
+After running the installer, edit the private server-side file, not the checked-in
+example. Do not paste credentials into shell commands, GitHub or public chats:
+
+```sh
+sudo nano /etc/runtime-kit/feishu.json
+```
+
+Fill `webhook_url` with the full webhook URL and `secret` with the signing secret.
+An empty URL disables notifications; an empty secret means signing is disabled
+and only works if the robot does not require signatures. This file is root-owned,
+group-readable by runtime-kit (0640); upgrades preserve it. Never commit it.
+
+Send one explicit test message without starting trading or changing the account:
+
+```sh
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py notify-test --data-dir /var/lib/runtime-kit/account --feishu-config /etc/runtime-kit/feishu.json
+```
+
+Then restart the service to load the configuration:
+
+```sh
+sudo systemctl restart runtime-kit.service
+```
+
+For direct terminal/user-service use, provide `--feishu-config /private/path/feishu.json`
+or set `FEISHU_CONFIG` in the service. `FEISHU_WEBHOOK_URL` and `FEISHU_SECRET`
+environment variables are also supported, but a restricted file avoids shell
+history exposure. A webhook URL cannot be supplied as a command-line argument.
+
+- One notification per committed OPEN, PARTIAL_CLOSE, CLOSE, STOP_ADJUSTED or
+  FUNDING event; no idle, startup or periodic account messages. Old ledger events
+  are not replayed when notifications are first enabled.
+- Includes the action and reason, quantities/prices, all remaining positions,
+  floating PnL, booked balance and equity from the **end of that scan**. In a scan
+  with several operations, notifications share its final snapshot, not the
+  intermediate state. Each quote timestamp is shown. Delayed messages remain
+  labeled historical snapshots, never claimed as live positions.
+- Delivery runs in a separate thread. The outbox is committed atomically with
+  the account, and delivery receipts are stored separately in `feishu-delivery.json`.
+  The sender never changes positions, balance or the trading rules. Network errors
+  retry after 5 seconds, with increasing delays up to 5 minutes; server Retry-After
+  may extend this. Successful sends are spaced at least 1.1 seconds apart.
+- Pending messages survive restarts. Already acknowledged messages are not resent.
+  Webhooks offer no exactly-once guarantee: a crash or timeout after acceptance but
+  before acknowledgement can cause a duplicate. Compare the event ID and part
+  number; notifications never execute trades.
+- Outbox retains at most 256 message parts / about 2 MiB / 24 hours. Older unsent
+  notifications can expire; drops are recorded and logged locally. Long messages
+  split into numbered parts to preserve all positions within Feishu's 20 KB limit.
+  The trade ledger remains authoritative. `run --once` can exit before delivery;
+  pending notifications wait for the next normal run.
+- Configuration is read at startup. Invalid configuration disables only messaging
+  with a redacted local error. On connection errors, the scanner continues. Check
+  `status --format json` -> `feishu` for pending, expired/dropped counts, last
+  successful send, error and next retry. Missing saved valuations stay unknown.
+
+Notify-test sends saved account information to the configured group. Replacing a
+webhook sends any remaining queued notifications to the new destination on restart;
+verify the target group before enabling. Backups should include the delivery receipt
+to reduce duplicate sends, and protect the config file separately as a secret.
