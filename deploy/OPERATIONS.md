@@ -140,11 +140,25 @@ history exposure. A webhook URL cannot be supplied as a command-line argument.
 - One notification per committed OPEN, PARTIAL_CLOSE, CLOSE, STOP_ADJUSTED or
   FUNDING event; no idle, startup or periodic account messages. Old ledger events
   are not replayed when notifications are first enabled.
-- Includes the action and reason, quantities/prices, all remaining positions,
-  floating PnL, booked balance and equity from the **end of that scan**. In a scan
+- Uses a blue Feishu Card 2.0 with three sections: account snapshot (including the
+  triggering action), a native holdings table, and a native closing-record table
+  for the last 12 hours. Requires Feishu/Lark client 7.20+ for Card 2.0 display.
+  Includes all remaining positions, floating PnL, booked balance and equity
+  from the **end of that scan**. In a scan
   with several operations, notifications share its final snapshot, not the
   intermediate state. Each quote timestamp is shown. Delayed messages remain
   labeled historical snapshots, never claimed as live positions.
+- Closing history uses current-account events and retained immutable archives,
+  deduplicated by event ID, within `(snapshot time - 12h, snapshot time]`, newest
+  first. An explicit `notify-test` uses its invocation time for this window while
+  labeling the account's older saved snapshot separately. Partial and full closes
+  are both shown. The fill subtotal sums `realizedPnlThisFill` (closing fee already
+  deducted). The completed-trade total sums `tradePnlIncludingCosts` only on CLOSE,
+  never on PARTIAL_CLOSE; it includes earlier partial fills, opening fees and
+  booked funding, possibly from outside the window. These totals must NOT be
+  added together or treated as the account's 12-hour return. Missing values remain
+  unknown. Expired or unreadable history is explicitly marked incomplete; no
+  reconstruction of balances or trading behavior is performed.
 - Delivery runs in a separate thread. The outbox is committed atomically with
   the account, and delivery receipts are stored separately in `feishu-delivery.json`.
   The sender never changes positions, balance or the trading rules. Network errors
@@ -164,8 +178,11 @@ history exposure. A webhook URL cannot be supplied as a command-line argument.
   receipt. Stop the worker and restore a consistent account-directory backup;
   do not delete/reset notification cursors as a quick fix. Trading is not reset.
 - Outbox retains at most 256 message parts / about 2 MiB / 24 hours. Older unsent
-  notifications can expire; drops are recorded and logged locally. Long messages
-  split into numbered parts to preserve all positions within Feishu's 20 KB limit.
+  notifications can expire; drops are recorded and logged locally. Large tables
+  split into numbered cards (at most ten rows per table per card) to preserve
+  all holdings and retained closing records within Feishu's 20 KB limit. Each
+  card repeats the overall snapshot/subtotals, not a separate per-page balance.
+  Pre-upgrade queued text messages still deliver in their original format.
   The trade ledger remains authoritative. `run --once` can exit before delivery;
   pending notifications wait for the next normal run.
 - Configuration is read at startup. Invalid configuration disables only messaging

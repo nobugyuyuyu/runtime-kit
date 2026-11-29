@@ -27,6 +27,7 @@ from urllib.request import Request, urlopen
 
 import terminal_view
 import feishu_notify
+import feishu_card
 from request_limits import RequestLimits
 
 
@@ -990,9 +991,11 @@ def commit_state(root, state):
         clean_event_orphans(root, state)
 
 
-def read_events(root):
+def read_event_snapshot(root, state=None):
+    """Read one history manifest; supplied state is owned by the locked writer."""
     with file_lock(root / ".history.lock", blocking=True):
-        state = load_state(root)
+        if state is None:
+            state = load_state(root)
         events = []
         for item in state.get("eventArchives", []):
             with open(archive_path(root, item["name"]), encoding="utf-8") as handle:
@@ -1001,7 +1004,12 @@ def read_events(root):
                 raise ValueError("Event archive does not match account")
             events.extend(saved["events"])
         events.extend(state["events"])
-        return events, state.get("eventHistoryDropped", 0)
+        return state, events, state.get("eventHistoryDropped", 0)
+
+
+def read_events(root, state=None):
+    _, events, dropped = read_event_snapshot(root, state)
+    return events, dropped
 
 
 def append_scan(root, result):
@@ -1085,7 +1093,8 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
             def stopped():
                 return stop.is_set() or request.exists()
             try:
-                notifier = feishu_notify.FeishuNotifier(root, state["accountId"], save_json, feishu_config)
+                notifier = feishu_notify.FeishuNotifier(root, state["accountId"], save_json, feishu_config,
+                                                       history_reader=lambda current: read_events(root, current))
                 notifier.start()
                 collector = collector_factory()
                 if isinstance(collector, BinancePublic):
@@ -1163,12 +1172,14 @@ def main(argv=None):
             config = feishu_notify.load_config(args.feishu_config)
             if config is None:
                 raise ValueError("Feishu webhook is not configured")
-            state, timestamp = load_state(root), now_ms()
+            state, events, dropped = read_event_snapshot(root)
+            timestamp = now_ms()
             snapshot = saved_status_snapshot(state, timestamp) or dict(time=timestamp, balance=state["balance"],
                                                                       **totals(state, state["lastQuotes"], timestamp))
             event = dict(id=str(uuid.uuid4()), type="TEST", time=timestamp, accountId=state["accountId"])
             client = feishu_notify.FeishuClient(config)
-            for index, part in enumerate(feishu_notify.split_message(feishu_notify.format_message(event, snapshot, state["initialBalance"]), event["id"])):
+            history = feishu_card.closing_history(events, state["accountId"], timestamp, bool(dropped))
+            for index, part in enumerate(feishu_card.format_cards(event, snapshot, state["initialBalance"], history)):
                 if index:
                     time.sleep(1.1)
                 client.send(part)

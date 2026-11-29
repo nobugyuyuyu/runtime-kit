@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import terminal_view as view
+import feishu_card
 
 
 MAX_PENDING = 256
@@ -74,8 +75,13 @@ def load_config(path=None, environ=None):
     return dict(webhook_url=url, secret=secret.strip())
 
 
-def make_payload(text, secret="", timestamp=None):
-    payload = dict(msg_type="text", content=dict(text=text))
+def make_payload(message, secret="", timestamp=None):
+    if isinstance(message, str):
+        payload = dict(msg_type="text", content=dict(text=message))
+    elif isinstance(message, dict) and message.get("schema") == "2.0":
+        payload = dict(msg_type="interactive", card=message)
+    else:
+        raise NotificationError("INVALID_MESSAGE")
     if secret:
         timestamp = str(int(time.time()) if timestamp is None else int(timestamp))
         key = (timestamp + "\n" + secret).encode("utf-8")
@@ -96,8 +102,8 @@ class FeishuClient:
         self.config = config
         self.opener = build_opener(NoRedirect())
 
-    def send(self, text):
-        request = Request(self.config["webhook_url"], data=make_payload(text, self.config["secret"]),
+    def send(self, message):
+        request = Request(self.config["webhook_url"], data=make_payload(message, self.config["secret"]),
                           headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
         try:
             with self.opener.open(request, timeout=5) as response:
@@ -222,8 +228,13 @@ def checked_outbox(state, ack_sequence=0):
         if (not isinstance(item, dict) or type(item.get("sequence")) is not int
                 or not previous < item["sequence"] <= outbox["lastSequence"]
                 or not view.numeric(item.get("createdAt")) or item["createdAt"] < 0
-                or not isinstance(item.get("eventId"), str) or not item["eventId"]
-                or not isinstance(item.get("text"), str)):
+                or not isinstance(item.get("eventId"), str) or not item["eventId"]):
+            raise NotificationError("OUTBOX_STATE_INVALID")
+        legacy = isinstance(item.get("text"), str) and "card" not in item
+        card = item.get("card")
+        current = ("text" not in item and isinstance(card, dict) and card.get("schema") == "2.0"
+                   and isinstance(card.get("body"), dict) and isinstance(card["body"].get("elements"), list))
+        if not (legacy or current):
             raise NotificationError("OUTBOX_STATE_INVALID")
         previous = item["sequence"]
     if ack_sequence > outbox["lastSequence"]:
@@ -231,19 +242,21 @@ def checked_outbox(state, ack_sequence=0):
     return outbox
 
 
-def stage_notifications(state, events, summary, ack_sequence, timestamp):
+def stage_notifications(state, events, summary, ack_sequence, timestamp, history=None):
     old = checked_outbox(state, ack_sequence)
     queue = [m for m in old.get("pending", []) if m["sequence"] > ack_sequence]
     fresh = [m for m in queue if timestamp - m["createdAt"] <= MAX_AGE_MS]
     dropped = old.get("droppedMessages", 0) + len(queue) - len(fresh)
     sequence = old.get("lastSequence", 0)
+    if history is None:
+        history = feishu_card.closing_history(state["events"] + events, state["accountId"], summary.get("time", timestamp),
+                                             bool(state.get("eventArchives") or state.get("eventHistoryDropped")))
     for event in events:
         if event.get("type") not in view.ACTIONS:
             continue
-        text = format_message(event, summary, state["initialBalance"])
-        for part in split_message(text, event["id"]):
+        for part in feishu_card.format_cards(event, summary, state["initialBalance"], history):
             sequence += 1
-            fresh.append(dict(sequence=sequence, eventId=event["id"], createdAt=timestamp, text=part))
+            fresh.append(dict(sequence=sequence, eventId=event["id"], createdAt=timestamp, card=part))
     sizes = [len(json.dumps(item, ensure_ascii=True, separators=(",", ":"))) + 1 for item in fresh]
     total, remove = sum(sizes), 0
     while len(fresh) - remove > MAX_PENDING or total > MAX_QUEUE_BYTES:
@@ -275,8 +288,9 @@ def delivery_status(root, state):
 
 
 class FeishuNotifier:
-    def __init__(self, root, account_id, save, config_path=None, client=None, clock=now_ms):
+    def __init__(self, root, account_id, save, config_path=None, client=None, clock=now_ms, history_reader=None):
         self.root, self.account_id, self.save, self.clock = root, account_id, save, clock
+        self.history_reader = history_reader
         self.stop, self.wake, self.lock = threading.Event(), threading.Event(), threading.Lock()
         self.thread, self.client, self.enabled = None, None, False
         self.last_log = None
@@ -317,7 +331,16 @@ class FeishuNotifier:
             try:
                 with self.lock:
                     ack = self.receipt["ackSequence"]
-                if stage_notifications(state, result["events"], result["summary"], ack, self.clock()):
+                history = None
+                if self.history_reader and any(e.get("type") in view.ACTIONS for e in result["events"]):
+                    try:
+                        events, dropped = self.history_reader(state)
+                        incomplete = bool(dropped)
+                    except Exception:
+                        events, incomplete = state["events"], True
+                        self.report("CLOSING_HISTORY_UNAVAILABLE")
+                    history = feishu_card.closing_history(events, state["accountId"], result["summary"]["time"], incomplete)
+                if stage_notifications(state, result["events"], result["summary"], ack, self.clock(), history):
                     self.report("OUTBOX_RETENTION_EXCEEDED")
             except NotificationError as exc:
                 self.disable(str(exc))
@@ -361,7 +384,7 @@ class FeishuNotifier:
         expired = now - item["createdAt"] > MAX_AGE_MS
         try:
             if not expired:
-                self.client.send(item["text"])
+                self.client.send(item["card"] if "card" in item else item["text"])
             receipt.update(ackSequence=item["sequence"], attempts=0, nextAttemptAt=self.clock() + 1100,
                            lastError=None, lastEventId=item["eventId"], updatedAt=self.clock())
             if expired:

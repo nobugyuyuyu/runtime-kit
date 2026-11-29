@@ -480,7 +480,8 @@ class FeishuIntegrationTests(unittest.TestCase):
             self.assertEqual(list(saved["positions"]), ["TEST0USDT"])
             self.assertEqual(len(saved["events"]), 1)
             self.assertEqual(saved["feishuOutbox"]["pending"][0]["eventId"], saved["events"][0]["id"])
-            self.assertIn("全部持仓：1 笔", saved["feishuOutbox"]["pending"][0]["text"])
+            card = saved["feishuOutbox"]["pending"][0]["card"]
+            self.assertIn("持仓信息 · 1 笔", json.dumps(card, ensure_ascii=False))
             self.assertNotIn(URL, (root / "state.json").read_text())
             self.assertNotIn("test-secret", (root / "state.json").read_text())
 
@@ -550,10 +551,12 @@ class FeishuIntegrationTests(unittest.TestCase):
             with patch.object(f, "load_config", return_value=CONFIG), patch.object(f, "FeishuClient", return_value=client), redirect_stdout(io.StringIO()):
                 self.assertEqual(v.main(["notify-test", "--data-dir", str(root)]), 0)
             client.send.assert_called_once()
-            text = client.send.call_args[0][0]
+            card = client.send.call_args[0][0]
+            self.assertEqual(card["schema"], "2.0")
+            text = json.dumps(card, ensure_ascii=False)
             self.assertIn("测试消息（未执行交易）", text)
-            self.assertIn("余额：400.0000 U", text)
-            self.assertIn("全部持仓：0 笔", text)
+            self.assertIn("余额 **400.0000 U**", text)
+            self.assertIn("持仓信息 · 0 笔", text)
             self.assertEqual((root / "state.json").read_bytes(), before)
 
 
