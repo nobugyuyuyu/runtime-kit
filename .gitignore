@@ -1,0 +1,43 @@
+# Runtime accounts and collected data must never be published.
+/paper-account/
+/data/
+/accounts/
+/runs/
+/archives/
+/reports/
+/experiments/
+/replay-*/
+**/state.json
+**/state-*.json
+**/latest.json
+**/latest-scan.json
+**/latest-markets/
+**/pause-request.json
+**/current-run.json
+**/next-run.json
+*.jsonl
+*.log
+*.lock
+*.db
+*.sqlite*
+
+# Credentials and local configuration.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.ssh/
+
+# Local caches and build artifacts.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.DS_Store
+*.zip
+*.tar.gz

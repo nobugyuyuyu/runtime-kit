@@ -1,0 +1,24 @@
+[Unit]
+Description=Python background worker
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/runtime-kit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -u %h/runtime-kit/strategy_v82.py run --data-dir %h/runtime-kit/paper-account
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=180
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
