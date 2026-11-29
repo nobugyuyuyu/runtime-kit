@@ -62,7 +62,7 @@ def load_config(path=None, environ=None):
     url = url.strip()
     try:
         parsed = urlsplit(url)
-        valid = (parsed.scheme == "https" and parsed.hostname in ("open.feishu.cn", "open.larksuite.com")
+        valid = (parsed.scheme == "https" and parsed.hostname in ("open.feishu.cn", "open.larksuite.com", "open.larkoffice.com")
                  and parsed.port in (None, 443) and not parsed.username and not parsed.password
                  and not parsed.query and not parsed.fragment
                  and re.fullmatch(r"/open-apis/bot/v2/hook/[A-Za-z0-9_-]{16,128}", parsed.path)

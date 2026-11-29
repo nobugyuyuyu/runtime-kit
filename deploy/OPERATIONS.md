@@ -110,6 +110,9 @@ sudo nano /etc/runtime-kit/feishu.json
 ```
 
 Fill `webhook_url` with the full webhook URL and `secret` with the signing secret.
+The exact HTTPS hosts `open.feishu.cn`, `open.larksuite.com` and
+`open.larkoffice.com` are supported. Keep the URL issued by the robot unchanged;
+do not replace its domain. The checked-in example must remain empty.
 An empty URL disables notifications; an empty secret means signing is disabled
 and only works if the robot does not require signatures. This file is root-owned,
 group-readable by runtime-kit (0640); upgrades preserve it. Never commit it.

@@ -44,9 +44,23 @@ class FeishuTests(unittest.TestCase):
             self.assertIsNone(f.load_config(path, environ={"FEISHU_WEBHOOK_URL": ""}))
             self.assertEqual(f.load_config(path, environ={"FEISHU_SECRET": "rotated"})["secret"], "rotated")
 
+    def test_supported_webhook_hosts_are_preserved_without_rewriting(self):
+        for host in ("open.feishu.cn", "open.larksuite.com", "open.larkoffice.com"):
+            with self.subTest(host=host):
+                url = URL.replace("open.feishu.cn", host)
+                config = f.load_config(environ={"FEISHU_WEBHOOK_URL": url})
+                self.assertEqual(config["webhook_url"], url)
+                client = f.FeishuClient(config)
+                with patch.object(client.opener, "open", return_value=io.BytesIO(b'{"code":0}')) as send:
+                    client.send("offline test")
+                    self.assertEqual(send.call_args[0][0].full_url, url)
+
     def test_config_rejects_redirect_targets_and_redacts_bad_inputs(self):
         urls = ["http://open.feishu.cn/open-apis/bot/v2/hook/1234567890123456", URL + "?secret=hidden",
                 URL.replace("open.feishu.cn", "evil.example"), URL.replace("https://", "https://user:password@"),
+                URL.replace("open.feishu.cn", "open.larkoffice.com.evil.example"),
+                URL.replace("open.feishu.cn", "open.larkoffice.com@evil.example"),
+                URL.replace("open.feishu.cn", "evil.example@open.larkoffice.com"),
                 URL.replace("open.feishu.cn", "open.feishu.cn:8443"), URL + "#hidden", URL + "/extra"]
         for url in urls:
             with self.subTest(url=url), self.assertRaises(f.NotificationError) as error:
