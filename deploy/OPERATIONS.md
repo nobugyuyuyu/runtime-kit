@@ -116,6 +116,9 @@ do not replace its domain. The checked-in example must remain empty.
 An empty URL disables notifications; an empty secret means signing is disabled
 and only works if the robot does not require signatures. This file is root-owned,
 group-readable by runtime-kit (0640); upgrades preserve it. Never commit it.
+The installer also repairs ownership/permissions of existing regular config
+files without changing their contents, so a root-only restored file remains
+readable by the service. Symlinked config directories/files are refused.
 
 Send one explicit test message without starting trading or changing the account:
 
@@ -151,6 +154,15 @@ history exposure. A webhook URL cannot be supplied as a command-line argument.
   Webhooks offer no exactly-once guarantee: a crash or timeout after acceptance but
   before acknowledgement can cause a duplicate. Compare the event ID and part
   number; notifications never execute trades.
+- If writing a delivery receipt fails after a successful send, the running process
+  retains the acknowledgement and retries only the disk write, not the message.
+  A crash before that acknowledgement is saved can still cause a duplicate.
+  Notification I/O errors never modify the account balance or place another trade.
+- Invalid outboxes or a receipt ahead of the account's outbox sequence disable
+  notifications with an explicit error instead of silently dropping newer events.
+  This can happen when restoring only an older `state.json` but retaining a newer
+  receipt. Stop the worker and restore a consistent account-directory backup;
+  do not delete/reset notification cursors as a quick fix. Trading is not reset.
 - Outbox retains at most 256 message parts / about 2 MiB / 24 hours. Older unsent
   notifications can expire; drops are recorded and logged locally. Long messages
   split into numbered parts to preserve all positions within Feishu's 20 KB limit.
@@ -160,6 +172,9 @@ history exposure. A webhook URL cannot be supplied as a command-line argument.
   with a redacted local error. On connection errors, the scanner continues. Check
   `status --format json` -> `feishu` for pending, expired/dropped counts, last
   successful send, error and next retry. Missing saved valuations stay unknown.
+  The normal table-format `status` also shows notification enablement at the last
+  scan, pending count, last successful send and error codes. It does not send a
+  message or claim that old enablement means the worker is currently running.
 
 Notify-test sends saved account information to the configured group. Replacing a
 webhook sends any remaining queued notifications to the new destination on restart;

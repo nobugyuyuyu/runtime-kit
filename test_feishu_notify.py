@@ -284,11 +284,154 @@ class FeishuTests(unittest.TestCase):
             sender = f.FeishuNotifier(root, state["accountId"], broken_save, client=client, clock=lambda: NOW)
             with self.assertRaises(OSError):
                 sender.step()
-            self.assertEqual(sender.receipt["ackSequence"], 0)
+            self.assertEqual(sender.receipt["ackSequence"], 1)
+            self.assertTrue(sender.receipt_dirty)
+            # A crash still loses the in-memory acknowledgement; webhooks do not
+            # provide an exactly-once API. Same-process retries are tested below.
             f.FeishuNotifier(root, state["accountId"], v.save_json, client=client, clock=lambda: NOW).step()
             self.assertEqual(client.send.call_count, 2)
             self.assertEqual(client.send.call_args_list[0], client.send.call_args_list[1])
             self.assertEqual((root / "state.json").read_bytes(), before)
+
+    def test_receipt_failure_retries_disk_write_without_resending_accepted_message(self):
+        state, summary, event = sample()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            f.stage_notifications(state, [event], summary, 0, NOW)
+            v.save_json(root / "state.json", state)
+            before = (root / "state.json").read_bytes()
+            client = Mock(spec=f.FeishuClient)
+            save = Mock(side_effect=OSError("disk full"))
+            sender = f.FeishuNotifier(root, state["accountId"], save, client=client, clock=lambda: NOW)
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    sender.step()
+            client.send.assert_called_once()
+            self.assertTrue(sender.receipt_dirty)
+            save.side_effect = v.save_json
+            sender.step()
+            self.assertFalse(sender.receipt_dirty)
+            self.assertEqual(f.read_receipt(root, state["accountId"])["ackSequence"], 1)
+            client.send.assert_called_once()
+            restarted = f.FeishuNotifier(root, state["accountId"], v.save_json, client=client, clock=lambda: NOW + 2000)
+            restarted.step()
+            client.send.assert_called_once()
+            self.assertEqual((root / "state.json").read_bytes(), before)
+
+    def test_failed_receipt_write_does_not_bypass_server_retry_deadline(self):
+        state, summary, event = sample()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()):
+            root = Path(directory)
+            f.stage_notifications(state, [event], summary, 0, NOW)
+            v.save_json(root / "state.json", state)
+            clock = [NOW]
+            client = Mock(spec=f.FeishuClient)
+            client.send.side_effect = [f.NotificationError("HTTP_429", 120), None]
+            save = Mock(side_effect=OSError("disk full"))
+            sender = f.FeishuNotifier(root, state["accountId"], save, client=client, clock=lambda: clock[0])
+            with self.assertRaises(OSError):
+                sender.step()
+            self.assertEqual(sender.receipt["ackSequence"], 0)
+            self.assertEqual(sender.receipt["nextAttemptAt"], NOW + 120000)
+            save.side_effect = v.save_json
+            sender.step()
+            clock[0] += 119999
+            sender.step()
+            self.assertEqual(client.send.call_count, 1)
+            clock[0] += 1
+            sender.step()
+            self.assertEqual(client.send.call_count, 2)
+            self.assertEqual(sender.receipt["ackSequence"], 1)
+
+    def test_restored_account_behind_receipt_disables_notifications_without_dropping_events(self):
+        state, summary, event = sample()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()):
+            root = Path(directory)
+            f.stage_notifications(state, [event], summary, 0, NOW)
+            v.save_json(root / "state.json", state)
+            v.save_json(root / f.RECEIPT_FILE, dict(accountId=state["accountId"], ackSequence=500,
+                                                  attempts=0, nextAttemptAt=0))
+            before = copy.deepcopy(state)
+            client = Mock(spec=f.FeishuClient)
+            sender = f.FeishuNotifier(root, state["accountId"], v.save_json, client=client, clock=lambda: NOW)
+            sender.start()
+            sender.stage(state, dict(events=[dict(event, id="new")], summary=summary))
+            self.assertFalse(sender.enabled)
+            self.assertIsNone(sender.thread)
+            self.assertEqual(sender.last_log, "DELIVERY_STATE_AHEAD_OF_ACCOUNT")
+            client.send.assert_not_called()
+            self.assertEqual(f.delivery_status(root, state)["lastError"], "DELIVERY_STATE_AHEAD_OF_ACCOUNT")
+            with self.assertRaisesRegex(f.NotificationError, "DELIVERY_STATE_AHEAD_OF_ACCOUNT"):
+                f.stage_notifications(state, [event], summary, 500, NOW)
+            self.assertEqual(state, before)
+            self.assertEqual(v.load_state(root), before)
+
+    def test_invalid_outbox_is_not_reset_or_allowed_to_suppress_notifications(self):
+        state, summary, event = sample()
+        f.stage_notifications(state, [event], summary, 0, NOW)
+        invalid = [None, {}, dict(state["feishuOutbox"], lastSequence=True),
+                   dict(state["feishuOutbox"], pending=[{}]),
+                   dict(state["feishuOutbox"], pending=state["feishuOutbox"]["pending"] * 2)]
+        for outbox in invalid:
+            with self.subTest(outbox=outbox), tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()):
+                root = Path(directory)
+                damaged = dict(state, feishuOutbox=outbox)
+                v.save_json(root / "state.json", damaged)
+                before = (root / "state.json").read_bytes()
+                sender = f.FeishuNotifier(root, state["accountId"], v.save_json, client=Mock(spec=f.FeishuClient))
+                self.assertFalse(sender.enabled)
+                self.assertEqual(sender.last_log, "OUTBOX_STATE_INVALID")
+                self.assertEqual(f.delivery_status(root, damaged)["lastError"], "OUTBOX_STATE_INVALID")
+                self.assertEqual((root / "state.json").read_bytes(), before)
+
+    def test_notification_status_rechecks_account_after_concurrent_scan_commit(self):
+        state, summary, event = sample()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale = copy.deepcopy(state)
+            f.stage_notifications(state, [event], summary, 0, NOW)
+            v.save_json(root / "state.json", state)
+            v.save_json(root / f.RECEIPT_FILE, dict(accountId=state["accountId"], ackSequence=1,
+                                                  attempts=0, nextAttemptAt=0, lastError=None))
+            status = f.delivery_status(root, stale)
+            self.assertEqual(status["pendingMessages"], 0)
+            self.assertIsNone(status["lastError"])
+
+    def test_notification_startup_read_failure_is_isolated(self):
+        state, _, _ = sample()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()):
+            sender = f.FeishuNotifier(Path(directory), state["accountId"], v.save_json, client=Mock(spec=f.FeishuClient))
+            self.assertFalse(sender.enabled)
+            self.assertEqual(sender.last_log, "DELIVERY_STATE_UNREADABLE")
+
+    def test_outbox_corruption_during_run_stops_only_sender_without_sending(self):
+        state, summary, event = sample()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()):
+            root = Path(directory)
+            f.stage_notifications(state, [event], summary, 0, NOW)
+            v.save_json(root / "state.json", state)
+            client = Mock(spec=f.FeishuClient)
+            sender = f.FeishuNotifier(root, state["accountId"], v.save_json, client=client, clock=lambda: NOW)
+            state["feishuOutbox"]["pending"] *= 2
+            v.save_json(root / "state.json", state)
+            before = (root / "state.json").read_bytes()
+            sender.run()
+            self.assertFalse(sender.enabled)
+            self.assertTrue(sender.stop.is_set())
+            self.assertEqual(sender.last_log, "OUTBOX_STATE_INVALID")
+            client.send.assert_not_called()
+            self.assertEqual((root / "state.json").read_bytes(), before)
+
+    def test_terminal_status_shows_notification_health_without_changing_account(self):
+        _, summary, _ = sample()
+        health = dict(enabledAtLastScan=True, pendingMessages=2, lastSentAt=NOW,
+                      lastError="HTTP_429", localErrorAtLastScan="DELIVERY_RECEIPT_WRITE_FAILED")
+        status = dict(summary, savedRunStatus="RUNNING", workerActive=True, feishu=health)
+        before = copy.deepcopy(status)
+        text = f.view.format_status(status, 400, width=120)
+        for fragment in ("飞书通知", "启用", "飞书待发送消息", "最近成功发送", "HTTP_429", "DELIVERY_RECEIPT_WRITE_FAILED"):
+            self.assertIn(fragment, text)
+        self.assertEqual(status, before)
 
     def test_slow_sender_does_not_block_staging_or_account_commits(self):
         state, summary, event = sample()
@@ -377,6 +520,26 @@ class FeishuIntegrationTests(unittest.TestCase):
             self.assertFalse(saved["runtime"]["feishuEnabled"])
             self.assertEqual(saved["runtime"]["feishuLocalError"], "CONFIG_UNREADABLE_OR_INVALID")
             self.assertNotIn("private-secret-name", log.getvalue())
+
+    def test_invalid_outbox_does_not_stop_scan_or_reset_the_account(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            root = Path(directory)
+            state = account()
+            state["feishuOutbox"] = {"pending": "damaged"}
+            v.save_json(root / "state.json", state)
+            scan = v.scan
+            def fixed_clock(state, collector, stopped):
+                return scan(state, collector, clock=lambda: NOW, stopped=stopped)
+            client = Mock(spec=f.FeishuClient)
+            with patch.object(f, "load_config", return_value=CONFIG), patch.object(f, "FeishuClient", return_value=client), patch.object(v, "scan", side_effect=fixed_clock):
+                v.run_account(root, once=True, collector_factory=FakeCollector)
+            saved = v.load_state(root)
+            self.assertEqual(saved["accountId"], state["accountId"])
+            self.assertEqual(len(saved["positions"]), 1)
+            self.assertEqual(saved["feishuOutbox"], {"pending": "damaged"})
+            self.assertFalse(saved["runtime"]["feishuEnabled"])
+            self.assertEqual(saved["runtime"]["feishuLocalError"], "OUTBOX_STATE_INVALID")
+            client.send.assert_not_called()
 
     def test_notify_test_sends_saved_state_without_trading_or_modification(self):
         with tempfile.TemporaryDirectory() as directory:

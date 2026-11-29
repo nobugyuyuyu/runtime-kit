@@ -39,10 +39,20 @@ install -d -o runtime-kit -g runtime-kit -m 0700 /var/lib/runtime-kit
 for file in strategy_v82.py terminal_view.py request_limits.py feishu_notify.py; do
     install -o root -g root -m 0644 "$SOURCE/$file" "/opt/runtime-kit/$file"
 done
+if [ -L /etc/runtime-kit ]; then
+    printf '%s\n' 'Refusing a symlinked configuration directory.' >&2
+    exit 1
+fi
 install -d -o root -g runtime-kit -m 0750 /etc/runtime-kit
+if [ -L /etc/runtime-kit/feishu.json ] || { [ -e /etc/runtime-kit/feishu.json ] && [ ! -f /etc/runtime-kit/feishu.json ]; }; then
+    printf '%s\n' 'Feishu configuration must be a regular file, not a symlink.' >&2
+    exit 1
+fi
 if [ ! -e /etc/runtime-kit/feishu.json ]; then
     install -o root -g runtime-kit -m 0640 "$SOURCE/deploy/feishu.example.json" /etc/runtime-kit/feishu.json
 fi
+chown root:runtime-kit /etc/runtime-kit/feishu.json
+chmod 0640 /etc/runtime-kit/feishu.json
 if [ ! -e /var/lib/runtime-kit/account ]; then
     runuser -u runtime-kit -- /usr/bin/python3 -B /opt/runtime-kit/strategy_v82.py init --data-dir /var/lib/runtime-kit/account
 else

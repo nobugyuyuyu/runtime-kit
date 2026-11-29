@@ -31,6 +31,7 @@ jobs:
           sudo /usr/bin/python3 - <<'PY'
           import grp
           import json
+          import os
           import stat
           from pathlib import Path
           path = Path('/var/lib/runtime-kit/account/state.json')
@@ -46,16 +47,35 @@ jobs:
           assert config.stat().st_gid == grp.getgrnam('runtime-kit').gr_gid
           assert stat.S_IMODE(config.parent.stat().st_mode) == 0o750
           config.write_text(json.dumps({'webhook_url': '', 'secret': 'offline-preservation-test'}))
+          os.chown(config, 0, 0)
+          config.chmod(0o600)
           PY
-          sudo -u runtime-kit /usr/bin/python3 -c "import sys; sys.path.insert(0, '/opt/runtime-kit'); import feishu_notify; assert feishu_notify.load_config('/etc/runtime-kit/feishu.json', environ={}) is None"
           sudo sh deploy/setup.sh
           sudo /usr/bin/python3 - <<'PY'
+          import grp
           import json
+          import stat
           from pathlib import Path
           state = json.loads(Path('/var/lib/runtime-kit/account/state.json').read_text())
           assert state['balance'] == 399.25 and state['runStatus'] == 'PAUSED'
-          config = json.loads(Path('/etc/runtime-kit/feishu.json').read_text())
-          assert config['secret'] == 'offline-preservation-test'
+          config = Path('/etc/runtime-kit/feishu.json')
+          assert json.loads(config.read_text())['secret'] == 'offline-preservation-test'
+          assert config.stat().st_uid == 0
+          assert config.stat().st_gid == grp.getgrnam('runtime-kit').gr_gid
+          assert stat.S_IMODE(config.stat().st_mode) == 0o640
           PY
+          sudo -u runtime-kit /usr/bin/python3 -c "import sys; sys.path.insert(0, '/opt/runtime-kit'); import feishu_notify; assert feishu_notify.load_config('/etc/runtime-kit/feishu.json', environ={}) is None"
           if systemctl is-active --quiet runtime-kit.service; then exit 1; fi
           if systemctl is-enabled --quiet runtime-kit.service; then exit 1; fi
+      - name: Reject configuration symlinks without changing their targets
+        run: |
+          sudo mv /etc/runtime-kit/feishu.json /etc/runtime-kit/feishu.original
+          sudo ln -s /etc/runtime-kit/feishu.original /etc/runtime-kit/feishu.json
+          if sudo sh deploy/setup.sh; then exit 1; fi
+          sudo /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = Path('/etc/runtime-kit/feishu.json')
+          assert config.is_symlink()
+          assert json.loads(config.read_text())['secret'] == 'offline-preservation-test'
+          PY

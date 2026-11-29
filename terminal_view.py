@@ -217,6 +217,14 @@ def format_status(status, initial_balance=None, width=None):
               ["暂停请求", "已发出，等待确认" if status.get("pauseRequested") else "无"]]
     if numeric(status.get("checkedAt")):
         fields.append(["查询时间", timestamp(status["checkedAt"]) + " 北京时间"])
+    notifications = status.get("feishu")
+    if isinstance(notifications, dict):
+        enabled = notifications.get("enabledAtLastScan")
+        fields.extend([["飞书通知（上次检测）", "启用" if enabled is True else "未启用" if enabled is False else "尚未记录"],
+                       ["飞书待发送消息", precise(notifications.get("pendingMessages"))],
+                       ["飞书最近成功发送", timestamp(notifications.get("lastSentAt"))],
+                       ["飞书发送错误", notifications.get("lastError") or "无"],
+                       ["飞书本地异常（上次检测）", notifications.get("localErrorAtLastScan") or "无"]])
     return "\n".join(["策略状态", table(["项目", "内容"], fields, width=width),
                       format_snapshot(status.get("savedSnapshot") or status, initial_balance, width)])
 

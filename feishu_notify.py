@@ -211,8 +211,28 @@ def read_receipt(root, account_id):
         raise NotificationError("DELIVERY_STATE_INVALID") from None
 
 
+def checked_outbox(state, ack_sequence=0):
+    outbox = state.get("feishuOutbox", dict(pending=[], lastSequence=0, droppedMessages=0))
+    if (not isinstance(outbox, dict) or type(outbox.get("lastSequence")) is not int
+            or outbox["lastSequence"] < 0 or not isinstance(outbox.get("pending"), list)
+            or type(outbox.get("droppedMessages")) is not int or outbox["droppedMessages"] < 0):
+        raise NotificationError("OUTBOX_STATE_INVALID")
+    previous = 0
+    for item in outbox["pending"]:
+        if (not isinstance(item, dict) or type(item.get("sequence")) is not int
+                or not previous < item["sequence"] <= outbox["lastSequence"]
+                or not view.numeric(item.get("createdAt")) or item["createdAt"] < 0
+                or not isinstance(item.get("eventId"), str) or not item["eventId"]
+                or not isinstance(item.get("text"), str)):
+            raise NotificationError("OUTBOX_STATE_INVALID")
+        previous = item["sequence"]
+    if ack_sequence > outbox["lastSequence"]:
+        raise NotificationError("DELIVERY_STATE_AHEAD_OF_ACCOUNT")
+    return outbox
+
+
 def stage_notifications(state, events, summary, ack_sequence, timestamp):
-    old = state.get("feishuOutbox", {})
+    old = checked_outbox(state, ack_sequence)
     queue = [m for m in old.get("pending", []) if m["sequence"] > ack_sequence]
     fresh = [m for m in queue if timestamp - m["createdAt"] <= MAX_AGE_MS]
     dropped = old.get("droppedMessages", 0) + len(queue) - len(fresh)
@@ -234,15 +254,24 @@ def stage_notifications(state, events, summary, ack_sequence, timestamp):
 
 
 def delivery_status(root, state):
-    outbox = state.get("feishuOutbox", {})
     runtime = state.get("runtime", {})
     try:
         receipt = read_receipt(root, state["accountId"])
+        outbox = checked_outbox(state)
+        if receipt["ackSequence"] > outbox["lastSequence"]:
+            # A scan may have committed after the caller read its account snapshot.
+            with open(root / "state.json", encoding="utf-8") as handle:
+                current = json.load(handle)
+            if current.get("accountId") != state["accountId"]:
+                raise NotificationError("ACCOUNT_CHANGED")
+            outbox = checked_outbox(current, receipt["ackSequence"])
         return dict(receipt, enabledAtLastScan=runtime.get("feishuEnabled"), localErrorAtLastScan=runtime.get("feishuLocalError"),
                     pendingMessages=sum(m["sequence"] > receipt["ackSequence"] for m in outbox.get("pending", [])),
                     droppedMessages=outbox.get("droppedMessages", 0))
-    except NotificationError:
-        return dict(lastError="DELIVERY_STATE_INVALID", pendingMessages=None)
+    except NotificationError as exc:
+        return dict(lastError=str(exc), pendingMessages=None)
+    except Exception:
+        return dict(lastError="DELIVERY_STATE_UNREADABLE", pendingMessages=None)
 
 
 class FeishuNotifier:
@@ -252,15 +281,23 @@ class FeishuNotifier:
         self.thread, self.client, self.enabled = None, None, False
         self.last_log = None
         self.receipt = dict(ackSequence=0)
+        self.receipt_dirty = False
         try:
             config = load_config(config_path) if client is None else None
             if config is None and client is None:
                 return
             self.receipt = read_receipt(root, account_id)
+            with open(root / "state.json", encoding="utf-8") as handle:
+                state = json.load(handle)
+            if state.get("accountId") != account_id:
+                raise NotificationError("ACCOUNT_CHANGED")
+            checked_outbox(state, self.receipt["ackSequence"])
             self.client = client or FeishuClient(config)
             self.enabled = True
         except NotificationError as exc:
             self.report(str(exc))
+        except Exception:
+            self.report("DELIVERY_STATE_UNREADABLE")
 
     def report(self, label):
         if label != self.last_log:
@@ -282,10 +319,32 @@ class FeishuNotifier:
                     ack = self.receipt["ackSequence"]
                 if stage_notifications(state, result["events"], result["summary"], ack, self.clock()):
                     self.report("OUTBOX_RETENTION_EXCEEDED")
+            except NotificationError as exc:
+                self.disable(str(exc))
             except Exception:
                 self.report("OUTBOX_FORMAT_FAILED")
 
+    def disable(self, label):
+        self.enabled = False
+        self.stop.set()
+        self.wake.set()
+        self.report(label)
+
+    def flush_receipt(self):
+        with self.lock:
+            receipt = dict(self.receipt)
+        self.save(self.root / RECEIPT_FILE, receipt)
+        self.receipt_dirty = False
+        if self.last_log == "DELIVERY_RECEIPT_WRITE_FAILED":
+            self.last_log = None
+
     def step(self):
+        if not self.enabled:
+            return
+        if self.receipt_dirty:
+            # Retry local persistence, not an already accepted webhook request.
+            self.flush_receipt()
+            return
         with self.lock:
             receipt = dict(self.receipt)
         now = self.clock()
@@ -295,7 +354,7 @@ class FeishuNotifier:
             state = json.load(handle)
         if state["accountId"] != self.account_id:
             raise NotificationError("ACCOUNT_CHANGED")
-        pending = state.get("feishuOutbox", {}).get("pending", [])
+        pending = checked_outbox(state, receipt["ackSequence"])["pending"]
         item = next((m for m in pending if m["sequence"] > receipt["ackSequence"]), None)
         if item is None or self.stop.is_set():
             return
@@ -317,16 +376,20 @@ class FeishuNotifier:
             receipt.update(attempts=attempts, nextAttemptAt=self.clock() + delay * 1000,
                            lastError=str(exc), updatedAt=self.clock())
             self.report(str(exc))
-        self.save(self.root / RECEIPT_FILE, receipt)
         with self.lock:
             self.receipt = receipt
+        self.receipt_dirty = True
+        self.flush_receipt()
 
     def run(self):
         while not self.stop.is_set():
             try:
                 self.step()
+            except NotificationError as exc:
+                self.disable(str(exc))
+                break
             except Exception:
-                self.report("DELIVERY_IO_ERROR")
+                self.report("DELIVERY_RECEIPT_WRITE_FAILED" if self.receipt_dirty else "DELIVERY_IO_ERROR")
                 if self.stop.wait(10):
                     break
             self.wake.wait(1)
