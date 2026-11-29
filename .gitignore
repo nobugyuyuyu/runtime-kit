@@ -16,6 +16,9 @@
 **/current-run.json
 **/next-run.json
 *.jsonl
+*.jsonl.*
+**/event-history/
+.v82-*.tmp
 *.log
 *.lock
 *.db

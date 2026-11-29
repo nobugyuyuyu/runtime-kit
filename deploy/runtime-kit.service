@@ -1,6 +1,7 @@
 [Unit]
 Description=Python background worker
 After=network-online.target
+Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -13,10 +14,18 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -u %h/runtime-kit/strategy_v82.py run --data-dir %h/runtime-kit/paper-account
 Restart=on-failure
 RestartSec=10
+RestartPreventExitStatus=78
 KillSignal=SIGINT
 TimeoutStopSec=180
 UMask=0077
 NoNewPrivileges=true
+MemoryHigh=256M
+MemoryMax=512M
+CPUQuota=80%
+TasksMax=64
+LimitNOFILE=256
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=100
 StandardOutput=journal
 StandardError=journal
 

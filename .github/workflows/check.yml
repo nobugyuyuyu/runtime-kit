@@ -1,0 +1,44 @@
+name: Runtime checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline regression tests
+        run: python -B -m unittest discover -s . -p 'test_*.py' -v
+      - name: Validate Linux configuration
+        run: |
+          sh -n deploy/setup.sh
+          systemd-analyze verify deploy/runtime-kit-system.service deploy/runtime-kit.service
+      - name: Install offline without starting or resetting the account
+        run: |
+          sudo sh deploy/setup.sh
+          sudo /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('/var/lib/runtime-kit/account/state.json')
+          state = json.loads(path.read_text())
+          assert state['balance'] == 400 and state['runStatus'] == 'PAUSED'
+          assert not state['positions'] and not state['events']
+          state['balance'] = 399.25
+          path.write_text(json.dumps(state))
+          PY
+          sudo sh deploy/setup.sh
+          sudo /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          state = json.loads(Path('/var/lib/runtime-kit/account/state.json').read_text())
+          assert state['balance'] == 399.25 and state['runStatus'] == 'PAUSED'
+          PY
+          if systemctl is-active --quiet runtime-kit.service; then exit 1; fi
+          if systemctl is-enabled --quiet runtime-kit.service; then exit 1; fi

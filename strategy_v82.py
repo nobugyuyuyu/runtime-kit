@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import math
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -21,9 +22,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import terminal_view
+from request_limits import RequestLimits
 
 
 VERSION = "V8.2-candidate"
@@ -39,6 +42,16 @@ RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              gapMs=180000, lossCount=4, cooldownMs=1800000)
 BAR_FIELDS = ("openTime", "closeTime", "open", "high", "low", "close", "volume")
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
+SCAN_LOG_BYTES = 8 * 1024 * 1024
+SCAN_LOG_BACKUPS = 7
+EVENT_BATCH = 200
+EVENT_ARCHIVES = 16
+EVENT_ARCHIVE_BYTES = 1024 * 1024
+MIN_FREE_BYTES = 128 * 1024 * 1024
+
+
+class StorageFull(OSError):
+    pass
 
 
 def now_ms():
@@ -108,6 +121,17 @@ def validate_state(state):
         raise ValueError("Invalid account")
     if not isinstance(state.get("events"), list):
         raise ValueError("Invalid event ledger")
+    archives = state.get("eventArchives", [])
+    if not isinstance(archives, list):
+        raise ValueError("Invalid event archive manifest")
+    names = set()
+    for item in archives:
+        if not isinstance(item, dict) or not isinstance(item.get("count"), int) or item["count"] <= 0:
+            raise ValueError("Invalid event archive manifest")
+        archive_path(Path("."), item.get("name"))
+        if item["name"] in names:
+            raise ValueError("Duplicate event archive")
+        names.add(item["name"])
     for symbol, p in state["positions"].items():
         if p["symbol"] != symbol or symbol not in state["markets"] or p["side"] not in ("LONG", "SHORT"):
             raise ValueError("Invalid position identity")
@@ -701,7 +725,9 @@ class BinancePublic:
     def __init__(self, clock=now_ms, fetch=None):
         self.clock = clock
         self.fetch = fetch or self.http_get
-        self.pool = ThreadPoolExecutor(max_workers=12)
+        self.limits = RequestLimits(clock)
+        self.stopped = lambda: False
+        self.pool = ThreadPoolExecutor(max_workers=6)
 
     def close(self):
         self.pool.shutdown(wait=True)
@@ -709,15 +735,30 @@ class BinancePublic:
     def http_get(self, endpoint, params):
         if endpoint not in self.ENDPOINTS:
             raise ValueError("Non-public endpoint forbidden")
+        if self.stopped():
+            raise RuntimeError("Worker stopping")
+        self.limits.check()
         url = "https://fapi.binance.com/fapi/v1/" + endpoint
         if params:
             url += "?" + urlencode(params)
         request = Request(url, headers={"User-Agent": "BIAN-V82-Paper/1.0"}, method="GET")
-        with urlopen(request, timeout=8) as response:
-            raw = response.read(8 * 1024 * 1024 + 1)
+        try:
+            with urlopen(request, timeout=8) as response:
+                headers = dict(response.headers.items())
+                self.limits.observe(headers)
+                raw = response.read(8 * 1024 * 1024 + 1)
+        except HTTPError as exc:
+            self.limits.observe(exc.headers or {}, exc.code)
+            exc.close()
+            raise
+        except (URLError, TimeoutError, OSError):
+            self.limits.observe({}, 503)
+            raise
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("Oversized market response")
         data = json.loads(raw)
+        if endpoint == "exchangeInfo":
+            self.limits.observe(headers, data=data)
         if isinstance(data, dict) and (data.get("success") is False or ("code" in data and str(data["code"]) not in ("0", "000000"))):
             raise ValueError("Binance rejected market request: " + str(data.get("msg", data.get("code"))))
         return data
@@ -847,7 +888,7 @@ def saved_status_snapshot(state, checked_at):
 
 def save_json(path, value):
     payload = json_text(value) + "\n"
-    fd, temporary = tempfile.mkstemp(prefix=".v82-", suffix=".tmp", dir=str(path.parent))
+    fd, temporary = tempfile.mkstemp(prefix=".v82-" + path.name + "-", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
@@ -897,6 +938,92 @@ def load_state(root):
     return state
 
 
+def archive_path(root, name):
+    if (not isinstance(name, str) or len(name) != 44 or not name.startswith("events-")
+            or not name.endswith(".json") or any(c not in "0123456789abcdef" for c in name[7:-5])):
+        raise ValueError("Invalid event archive name")
+    return root / "event-history" / name
+
+
+def clean_event_orphans(root, state):
+    directory = root / "event-history"
+    keep = {item["name"] for item in state.get("eventArchives", [])}
+    for path in directory.glob("events-*.json"):
+        archive_path(root, path.name)
+        if path.name not in keep:
+            path.unlink()
+    for path in directory.glob(".v82-*.tmp"):
+        path.unlink()
+
+
+def commit_state(root, state):
+    """Publish immutable archive files via the same atomic account-state commit."""
+    with file_lock(root / ".history.lock", blocking=True):
+        manifest = list(state.get("eventArchives", []))
+        count = max(0, (len(state["events"]) - EVENT_BATCH) // EVENT_BATCH * EVENT_BATCH)
+        batches = []
+        for start in range(0, count, EVENT_BATCH):
+            events = state["events"][start:start + EVENT_BATCH]
+            item = dict(name="events-" + uuid.uuid4().hex + ".json", count=len(events))
+            manifest.append(item)
+            batches.append((item, events))
+        if count:
+            directory = root / "event-history"
+            directory.mkdir(exist_ok=True, mode=0o700)
+            retained = manifest[-EVENT_ARCHIVES:]
+            names = {item["name"] for item in retained}
+            for item, events in batches:
+                if item["name"] not in names:
+                    continue
+                payload = dict(accountId=state["accountId"], events=events)
+                if len(json_text(payload).encode("utf-8")) + 1 > EVENT_ARCHIVE_BYTES:
+                    raise ValueError("Event archive exceeds size limit; account not committed")
+                save_json(archive_path(root, item["name"]), payload)
+            state["eventArchives"] = retained
+            state["eventHistoryDropped"] = state.get("eventHistoryDropped", 0) + sum(
+                item["count"] for item in manifest[:-EVENT_ARCHIVES])
+            state["events"] = state["events"][count:]
+        save_json(root / "state.json", state)
+        # Cleanup only after publication. Unreferenced files from interrupted commits
+        # are invisible to readers and can be removed on the next worker start.
+        clean_event_orphans(root, state)
+
+
+def read_events(root):
+    with file_lock(root / ".history.lock", blocking=True):
+        state = load_state(root)
+        events = []
+        for item in state.get("eventArchives", []):
+            with open(archive_path(root, item["name"]), encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if saved.get("accountId") != state["accountId"] or len(saved["events"]) != item["count"]:
+                raise ValueError("Event archive does not match account")
+            events.extend(saved["events"])
+        events.extend(state["events"])
+        return events, state.get("eventHistoryDropped", 0)
+
+
+def append_scan(root, result):
+    payload = (json_text(result) + "\n").encode("utf-8")
+    if len(payload) > SCAN_LOG_BYTES:
+        raise ValueError("Scan log record exceeds size limit")
+    path = root / "scans.jsonl"
+    if path.exists() and path.stat().st_size + len(payload) > SCAN_LOG_BYTES:
+        for index in range(SCAN_LOG_BACKUPS, 0, -1):
+            source = path if index == 1 else root / ("scans.jsonl.%d" % (index - 1))
+            if source.exists():
+                os.replace(source, root / ("scans.jsonl.%d" % index))
+    with open(path, "ab") as handle:
+        handle.write(payload)
+
+
+def check_storage(root):
+    free = shutil.disk_usage(root).free
+    if free < MIN_FREE_BYTES:
+        raise StorageFull("Low disk space (%d bytes free); paused without liquidating. Free space before restarting." % free)
+    return free
+
+
 def init_account(root, timestamp=None):
     # Existing directories, including every JS account, are never initialized over.
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -941,6 +1068,12 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
     try:
         with file_lock(root / ".writer.lock"):
             state = load_state(root)
+            with file_lock(root / ".history.lock", blocking=True):
+                clean_event_orphans(root, state)
+            for temporary in root.glob(".v82-state.json-*.tmp"):
+                temporary.unlink()
+            check_storage(root)
+            commit_state(root, state)
             with file_lock(root / ".control.lock", blocking=True):
                 request = root / "pause-request.json"
                 if request.exists():
@@ -952,19 +1085,26 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                 return stop.is_set() or request.exists()
             try:
                 collector = collector_factory()
+                if isinstance(collector, BinancePublic):
+                    collector.stopped = stopped
+                    collector.limits.restore(state.get("runtime", {}).get("api", {}))
                 while not stopped():
                     tick = time.monotonic()
+                    free = check_storage(root)
                     next_state = copy.deepcopy(state)
                     result = scan(next_state, collector, stopped=stopped)
-                    save_json(root / "state.json", next_state)
+                    next_state["runtime"] = dict(scanDurationSeconds=round(time.monotonic() - tick, 3),
+                                                 completedAt=now_ms(), freeDiskBytes=free)
+                    if isinstance(collector, BinancePublic):
+                        next_state["runtime"]["api"] = collector.limits.snapshot()
+                    commit_state(root, next_state)
                     state = next_state
-                    # Only committed events are printed. state.json is the authoritative event ledger.
+                    # Only committed events are printed. Archives are referenced by state.json.
                     snapshot = {k: result["summary"][k] for k in
                                 ("time", "localTime", "balance", "equity", "positions", "floatingPnl", "margin", "reservedRisk")
                                 if k in result["summary"]}
                     print_trade_events(result["events"], snapshot, state["initialBalance"], output_format)
-                    with open(root / "scans.jsonl", "a", encoding="utf-8") as handle:
-                        handle.write(json_text(result) + "\n")
+                    append_scan(root, result)
                     if result["summary"]["errors"]:
                         errors, timestamp_ms = result["summary"]["errors"], now_ms()
                         message = (json_text(dict(time=timestamp_ms, errors=errors)) if output_format == "json"
@@ -977,7 +1117,12 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                         stop.wait(min(0.25, max(0, deadline - time.monotonic())))
                     # Overruns skip missed intervals; never overlap or replay checks.
             finally:
+                # A replace may succeed before directory fsync or log output fails.
+                # Reload the published version rather than overwrite it with an old cycle.
+                state = load_state(root)
                 state.update(runStatus="PAUSED", pausedAt=now_ms(), pauseReason="WORKER_EXIT_NO_LIQUIDATION")
+                if isinstance(collector, BinancePublic):
+                    state.setdefault("runtime", {})["api"] = collector.limits.snapshot()
                 state.pop("workerPid", None)
                 save_json(root / "state.json", state)
     finally:
@@ -1009,7 +1154,9 @@ def main(argv=None):
             payload = dict(status="PAUSED", positionCount=len(state["positions"]), liquidated=False)
             print(json_text(payload) if args.format == "json" else terminal_view.format_receipt(payload))
         elif args.command == "events":
-            events = load_state(root)["events"]
+            events, dropped = read_events(root)
+            if dropped:
+                print("History retention: %d older events expired; account balances are unchanged." % dropped, file=sys.stderr)
             if not events and args.format == "table":
                 print(terminal_view.format_events(events))
             else:
@@ -1021,13 +1168,14 @@ def main(argv=None):
             payload = dict(accountId=state["accountId"], savedRunStatus=state["runStatus"], workerActive=active,
                            balance=state["balance"], lastScanAt=state["lastScanAt"],
                            pauseRequested=(root / "pause-request.json").exists(),
+                           runtime=state.get("runtime"), eventHistoryDropped=state.get("eventHistoryDropped", 0),
                            quoteNotice="Saved quotes only; missing/stale valuation is null, not zero",
                            checkedAt=checked_at, savedSnapshot=saved_status_snapshot(state, checked_at),
                            **totals(state, state["lastQuotes"], checked_at))
             print(json_text(payload) if args.format == "json" else terminal_view.format_status(payload, state["initialBalance"]))
     except Exception as exc:
         print("ERROR: " + str(exc), file=sys.stderr)
-        return 1
+        return 78 if isinstance(exc, StorageFull) else 1
     return 0
 
 
