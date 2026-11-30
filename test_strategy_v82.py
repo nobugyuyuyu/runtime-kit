@@ -3,7 +3,6 @@
 import copy
 import json
 import random
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,8 +27,11 @@ def quote(symbol="TEST0USDT", side="LONG", timestamp=NOW):
     short = side == "SHORT"
     return dict(symbol=symbol, time=timestamp, bid=99.75 if short else 100.21, ask=99.79 if short else 100.25,
                 mark=99.77 if short else 100.23, spread=0.0004, atr=1, volumeRatio=2,
+                changePct=-5.0 if short else 5.0,
                 ema5=100.5 if short else 99.5, ema15fast=101 if short else 99,
-                ema15slow=102 if short else 98, close15=100, priorHigh=104 if short else 100,
+                ema15slow=102 if short else 98, close15=100,
+                ema1hfast=101 if short else 99, ema1hslow=102 if short else 98, close1h=100,
+                priorHigh=104 if short else 100,
                 priorLow=100 if short else 96, candle=bar(end, 99.8 if short else 100.2, 100.5 if short else 99.5),
                 pullback=dict(candle=bar(end - v.BAR), priorCandle=bar(end - 2 * v.BAR), ema=99.5), funding=[])
 
@@ -56,7 +58,7 @@ def fixture(side="LONG"):
     s, q, p = account(), quote(side=side), position(side=side)
     s["balance"] = 399.5
     s["positions"][p["symbol"]] = p
-    q.update(bid=100, ask=100.01, mark=100, close15=102 if side == "LONG" else 98, ema15fast=100)
+    q.update(bid=100, ask=100.01, mark=100, close15=102 if side == "LONG" else 98, ema15fast=100, ema15slow=100)
     p["structureExit"]["bestExecutable"] = 100 if side == "LONG" else 100.01
     p["structureExit"]["level"] = None
     return s, p, q
@@ -85,7 +87,7 @@ class FakeCollector:
         if self.ranking_error:
             raise ValueError("ranking unavailable")
         return dict(time=NOW, contracts={n: contract(n, self.maximum) for n in self.names},
-                    members=[dict(symbol=n, quoteVolume=1e7) for n in self.names])
+                    members=[dict(symbol=n, quoteVolume=1e7, changePct=5.0) for n in self.names])
 
     def quote(self, symbol, instrument, p=None):
         self.calls.append(symbol)
@@ -150,6 +152,8 @@ class StrategyTests(unittest.TestCase):
             lambda s, q: q.update(spread=0.002),
             lambda s, q: q.update(volumeRatio=0.9),
             lambda s, q: q.update(ema15fast=98, ema15slow=99),
+            lambda s, q: q.update(ema1hfast=98, ema1hslow=99),
+            lambda s, q: q.update(changePct=-5.0),
             lambda s, q: q.update(ask=102),
             lambda s, q: q.update(time=NOW - 31000),
             lambda s, q: q["candle"].update(closeTime=NOW),
@@ -238,12 +242,19 @@ class StrategyTests(unittest.TestCase):
             self.assertFalse(s["positions"])
             self.assertAlmostEqual(s["events"][-1]["price"], q["bid"] * (1 - v.SLIP))
 
-    def test_trailing_below_2r_and_monotonic(self):
+    def test_trailing_after_1r_and_monotonic(self):
         for side in ("LONG", "SHORT"):
             s, p, q = fixture(side)
+            # Below 1R (initialDistance=10): favorable move of 4 does NOT activate trailing yet.
             q.update(bid=104 if side == "LONG" else 95.99, ask=104.01 if side == "LONG" else 96)
             apply(s, q)
-            self.assertEqual(p["stop"], 102 if side == "LONG" else 98)
+            self.assertEqual(p["stop"], 90 if side == "LONG" else 110)
+            self.assertFalse(p["structureExit"]["stopMoved"])
+            # Reach >= 1R (favorable move of 10): trailing activates at best -/+ 2.5*ATR (2.5).
+            q.update(bid=110 if side == "LONG" else 89.99, ask=110.01 if side == "LONG" else 90)
+            apply(s, q)
+            self.assertEqual(p["stop"], 107.5 if side == "LONG" else 92.5)
+            self.assertTrue(p["structureExit"]["stopMoved"])
             self.assertGreater(v.expected_net_at_stop(p, p["stop"]), 0)
             old = p["stop"]
             q["atr"] = 4
@@ -256,11 +267,11 @@ class StrategyTests(unittest.TestCase):
 
     def test_crossed_new_protection_uses_current_fill_not_stop(self):
         s, p, q = fixture()
-        p["structureExit"]["bestExecutable"] = 105
-        q.update(bid=102, ask=102.01)
+        p["structureExit"]["bestExecutable"] = 112
+        q.update(bid=109, ask=109.01)
         apply(s, q)
         self.assertEqual(s["events"][-1]["reason"], "OBSERVED_DYNAMIC_PROTECTION_BREACH")
-        self.assertAlmostEqual(s["events"][-1]["price"], 102 * .9997)
+        self.assertAlmostEqual(s["events"][-1]["price"], 109 * .9997)
 
     def test_structure_half_once_and_dust_not_consumed(self):
         for side in ("LONG", "SHORT"):
@@ -369,10 +380,12 @@ class StrategyTests(unittest.TestCase):
         s = account()
         for _ in range(4):
             p, q = position(), quote()
-            q.update(bid=99, ask=99.01)
+            # Loss ~31 U (>= 0.25R of ~101.6 U risk) counts as a significant loss.
+            q.update(bid=97, ask=97.01)
             s["positions"][p["symbol"]] = p
             v.close_position(s, q, {q["symbol"]: q}, "TEST_LOSS")
         self.assertEqual(s["cooldownUntil"], NOW + 1800000)
+        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
 
     def test_scan_eight_small_positions_no_count_cap(self):
         names = ["TEST%dUSDT" % n for n in range(8)]
@@ -486,7 +499,8 @@ class CollectorTests(unittest.TestCase):
         if endpoint == "premiumIndex":
             return dict(symbol=symbol, time=NOW, markPrice="100")
         if endpoint == "klines":
-            return self.raw_bars(v.BAR if params["interval"] == "5m" else 3 * v.BAR)
+            interval = {"5m": v.BAR, "15m": 3 * v.BAR, "1h": v.HOUR_BAR}[params["interval"]]
+            return self.raw_bars(interval)
         if endpoint == "fundingRate":
             return []
         raise AssertionError("Unexpected endpoint " + endpoint)
@@ -498,6 +512,9 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(q["atr"], 2)
             self.assertEqual(q["volumeRatio"], 1)
             self.assertEqual(q["close15"], 100)
+            self.assertEqual(q["close1h"], 100)
+            self.assertEqual(q["ema1hfast"], 100)
+            self.assertEqual(q["ema1hslow"], 100)
             with self.assertRaises(ValueError):
                 collector.http_get("order", {})
         finally:
@@ -687,118 +704,103 @@ v.run_account(Path(__import__('sys').argv[1]), collector_factory=Offline)
             self.assertFalse(v.lock_busy(root))
 
 
-@unittest.skipUnless(
-    shutil.which("node") and all(
-        (Path(__file__).resolve().parent.parent / name).is_file()
-        for name in ("portfolio-v7.mjs", "portfolio-v82.mjs", "exit-v81.mjs")
-    ),
-    "Optional parity checks require Node and the original JS reference files",
-)
-class JavaScriptParityTests(unittest.TestCase):
-    def js(self, payload):
-        source = r'''
-import fs from 'node:fs';
-import { signalV7, sizeV7Order, managePosition, settleFunding } from './portfolio-v7.mjs';
-import { V82_RULES, createV82State, runV82PortfolioCheck } from './portfolio-v82.mjs';
-import { initializeV81, decideV81 } from './exit-v81.mjs';
-const input=JSON.parse(fs.readFileSync(0,'utf8'));
-const out=[];
-for (const f of input) {
-  const s=f.s, q=f.q, qs=new Map(Object.entries(f.quotes || {[q?.symbol]:q}));
-  if(f.op==='signal') out.push(signalV7(s,q,f.now));
-  if(f.op==='size') out.push(sizeV7Order(s,q,f.setup,qs,f.now,V82_RULES));
-  if(f.op==='exit') {
-    const p=s.positions[q.symbol]; p.strategyVersion=7; p.exitRules={priceTrendExit:true};
-    p.structureExit.variant={id:'v81_review',profitProtection:true,stagnationReview:true};
-    managePosition(s,q,qs,decideV81);
-    out.push({balance:s.balance,positions:Object.values(s.positions).map(p=>({qty:p.qty,stop:p.stop,tradeNet:p.tradeNet})),
-      events:s.events.map(e=>({type:e.type,reason:e.reason,price:e.price??null,qty:e.qty}))});
-  }
-  if(f.op==='scan') {
-    const result=await runV82PortfolioCheck(s, {clock:()=>f.now,parseInstrument:x=>x,
-      marketCollector:async(_m,n)=>f.quotes[n],universeCollector:async()=>({time:f.now,gainers:[],losers:[],
-        contracts:new Map(f.names.map(n=>[n,f.instrument])),members:f.names.map(symbol=>({symbol,quoteVolume:1e7}))})});
-    out.push({balance:s.balance,positions:Object.values(s.positions).map(p=>({symbol:p.symbol,qty:p.qty,entry:p.entry,stop:p.stop,tradeNet:p.tradeNet})),
-      equity:result.summary.equity});
-  }
-}
-console.log(JSON.stringify(out));
-'''
-        result = subprocess.run(["node", "--input-type=module", "-e", source], input=json.dumps(payload), text=True,
-                                capture_output=True, cwd=Path(__file__).resolve().parent.parent, timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+class StrategyV83Tests(unittest.TestCase):
+    def test_v83_rejects_legacy_v82_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v82-1", portfolioVersion="V8.2-candidate", exitVariant="v81_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
 
-    def test_signal_and_300_random_sizing_cases_match_original(self):
-        payload, expected, rng = [], [], random.Random(913)
+    def test_1h_trend_alignment_and_24h_direction_alignment(self):
         for side in ("LONG", "SHORT"):
             s, q = account(), quote(side=side)
-            payload.append(dict(op="signal", s=s, q=q, now=NOW))
-            expected.append(v.signal_for(s, q, NOW))
-        for _ in range(300):
-            side, s, qs = rng.choice(("LONG", "SHORT")), account(), {}
-            for n in range(1, rng.randrange(1, 9)):
-                symbol = "TEST%dUSDT" % n
-                p = position(symbol, rng.choice(("LONG", "SHORT")), rng.random() * 4 + .05, rng.random() * 2 + .1)
-                p["leverage"] = 15
-                s["positions"][symbol] = p
-                qs[symbol] = dict(quote(symbol), mark=98 + rng.random() * 4)
-            q = quote(side=side)
-            qs[q["symbol"]] = q
-            setup = dict(side=side, stopAnchor=99 if side == "LONG" else 101)
-            payload.append(dict(op="size", s=s, q=q, quotes=qs, setup=setup, now=NOW))
-            expected.append(v.size_order(s, q, setup, qs, NOW))
-        results = self.js(payload)
-        for actual, want in zip(results, expected):
-            if want is None:
-                self.assertIsNone(actual)
-            else:
-                for key, value in want.items():
-                    if isinstance(value, (float, int)):
-                        self.assertAlmostEqual(actual[key], value, places=9)
-                    else:
-                        self.assertEqual(actual[key], value)
+            self.assertEqual(v.signal_for(s, q, NOW)["side"], side)
+            # Misaligned 1H trend blocks entry.
+            bad_1h = copy.deepcopy(q)
+            bad_1h["ema1hfast"], bad_1h["ema1hslow"] = bad_1h["ema1hslow"], bad_1h["ema1hfast"]
+            res = v.signal_for(s, bad_1h, NOW)
+            self.assertIsNone(res["side"])
+            self.assertIn("1H_TREND_NOT_ALIGNED", res["reasons"][side]["breakout"])
+            # Opposite 24h change blocks entry.
+            res_24h = v.signal_for(s, q, NOW, change_pct=-q["changePct"])
+            self.assertIsNone(res_24h["side"])
+            self.assertIn("24H_CHANGE_NOT_ALIGNED", res_24h["reasons"][side]["breakout"])
 
-    def test_exit_decisions_match_original(self):
-        payload, expected = [], []
+    def test_breakout_lookback_uses_12_closed_5m_bars(self):
+        def fetch(endpoint, params):
+            raw = CollectorTests().fetcher(endpoint, params)
+            if endpoint == "klines" and params["interval"] == "5m":
+                # Bar index -11 (10 bars before last closed bar) is outside old 6-bar lookback, inside 12-bar lookback.
+                raw[-11][2] = "108.5"
+                raw[-11][3] = "92.5"
+            return raw
+        c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
+        try:
+            q = c.quote("TEST0USDT", I)
+            self.assertEqual(q["priorHigh"], 108.5)
+            self.assertEqual(q["priorLow"], 92.5)
+        finally:
+            c.close()
+
+    def test_minimum_initial_stop_distance_is_two_percent(self):
+        s, q = account(), quote(side="LONG")
+        q["atr"] = 0.2  # 2*ATR = 0.4 (< 2% of ~100.28)
+        order = v.size_order(s, q, dict(side="LONG", stopAnchor=100.0), {q["symbol"]: q}, NOW)
+        self.assertIsNotNone(order)
+        self.assertGreaterEqual(order["distance"] / order["entry"], 0.02 - 1e-6)
+
+    def test_15m_trend_exit_uses_slow_ema50_not_fast_ema20(self):
         for side in ("LONG", "SHORT"):
-            for mode in ("trail", "structure", "stalled", "trend", "gap", "stop"):
-                s, p, q = StrategyTests().stalled(side) if mode == "stalled" else fixture(side)
-                d = v.direction(side)
-                s["markets"][q["symbol"]]["lastValidCheck"] = q["time"] - 60000
-                if mode == "trail":
-                    q.update(bid=104 if d > 0 else 95.99, ask=104.01 if d > 0 else 96)
-                if mode == "structure":
-                    p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
-                    q["time"] += v.BAR
-                    s["markets"][q["symbol"]]["lastValidCheck"] = q["time"] - 60000
-                    q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
-                if mode == "trend":
-                    q["close15"] = 100 - d
-                if mode == "gap":
-                    s["markets"][q["symbol"]]["lastValidCheck"] = q["time"] - 180001
-                if mode == "stop":
-                    q.update(bid=89 if d > 0 else 111, ask=89.01 if d > 0 else 111.01)
-                payload.append(dict(op="exit", s=copy.deepcopy(s), q=q))
-                v.manage_position(s, q, {q["symbol"]: q})
-                expected.append(dict(balance=s["balance"], positions=[{k: p[k] for k in ("qty", "stop", "tradeNet")} for p in s["positions"].values()],
-                                     events=[{k: e.get(k) for k in ("type", "reason", "price", "qty")} for e in s["events"]]))
-        for actual, want in zip(self.js(payload), expected):
-            self.assertAlmostEqual(actual.pop("balance"), want.pop("balance"), places=9)
-            for a, w in zip(actual["events"], want["events"]):
-                if w["price"] is not None:
-                    self.assertAlmostEqual(a.pop("price"), w.pop("price"), places=9)
-            self.assertEqual(actual, want)
+            s, p, q = fixture(side)
+            d = v.direction(side)
+            q.update(ema15fast=100, ema15slow=100 - 4 * d, close15=100 - 2 * d)
+            apply(s, q)
+            self.assertIn(p["symbol"], s["positions"])
+            q["close15"] = 100 - 5 * d
+            apply(s, q)
+            self.assertNotIn(p["symbol"], s["positions"])
+            self.assertEqual(s["events"][-1]["reason"], "CONFIRMED_15M_TREND_LOST")
 
-    def test_full_scan_matches_original_eight_positions(self):
-        names = ["TEST%dUSDT" % n for n in range(8)]
-        s, qs = account(names), {n: quote(n) for n in names}
-        actual = self.js([dict(op="scan", s=copy.deepcopy(s), quotes=qs, names=names, instrument=dict(I, maxQty=1), now=NOW)])[0]
-        result = v.scan(s, FakeCollector(names, 1), clock=lambda: NOW)
-        self.assertAlmostEqual(actual["balance"], s["balance"], places=9)
-        self.assertAlmostEqual(actual["equity"], result["summary"]["equity"], places=6)
-        expected = [{k: p[k] for k in ("symbol", "qty", "entry", "stop", "tradeNet")} for p in s["positions"].values()]
-        self.assertEqual(actual["positions"], expected)
+    def test_partial_close_suppressed_after_profit_trailing_activates(self):
+        for side in ("LONG", "SHORT"):
+            s, p, q = fixture(side)
+            d = v.direction(side)
+            # First move >= 1R so protective stop moves into profit and sets stopMoved=True.
+            q.update(bid=111 if d > 0 else 88.99, ask=111.01 if d > 0 else 89)
+            apply(s, q)
+            self.assertTrue(p["structureExit"]["stopMoved"])
+            # Now trigger a 5m structure-weakness candle while staying above the protective stop.
+            p["structureExit"]["level"] = dict(price=110.5 if d > 0 else 89.5, pivotCloseTime=0)
+            q["time"] += v.BAR
+            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 110 if d > 0 else 90)
+            q.update(bid=110 if d > 0 else 89.99, ask=110.01 if d > 0 else 90)
+            apply(s, q)
+            self.assertEqual(p["qty"], 10)
+            self.assertFalse(p["structureExit"]["partialTaken"])
+
+    def test_minor_losses_do_not_trigger_cooldown_and_significant_loss_sets_symbol_cooldown(self):
+        s = account(["TEST0USDT", "TEST1USDT"])
+        # Four tiny losses (< 0.25R of ~101.6 U risk) must not trigger global or symbol cooldown.
+        for _ in range(4):
+            p, q = position("TEST0USDT"), quote("TEST0USDT")
+            q.update(bid=99.5, ask=99.51)
+            s["positions"]["TEST0USDT"] = p
+            v.close_position(s, q, {"TEST0USDT": q}, "MINOR_LOSS")
+        self.assertEqual(s["lossStreak"], 0)
+        self.assertEqual(s["cooldownUntil"], 0)
+        self.assertEqual(s["markets"]["TEST0USDT"].get("cooldownUntil", 0), 0)
+        # One significant loss (>= 0.25R) sets 30m cooldown on TEST0USDT only, not TEST1USDT.
+        p, q = position("TEST0USDT"), quote("TEST0USDT")
+        q.update(bid=96, ask=96.01)
+        s["positions"]["TEST0USDT"] = p
+        v.close_position(s, q, {"TEST0USDT": q}, "REAL_LOSS")
+        self.assertEqual(s["lossStreak"], 1)
+        self.assertEqual(s["cooldownUntil"], 0)
+        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
+        q0, q1 = quote("TEST0USDT"), quote("TEST1USDT")
+        setup = dict(side="LONG", stopAnchor=99)
+        self.assertIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q0, setup, {"TEST0USDT": q0}, NOW + 1000, False))
+        self.assertNotIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q1, setup, {"TEST1USDT": q1}, NOW + 1000, False))
 
 
 if __name__ == "__main__":

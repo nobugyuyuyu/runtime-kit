@@ -20,6 +20,7 @@ REASONS = {
     "SHORT_TERM_STRUCTURE_WEAKENED": "5 分钟价格结构转弱",
     "BREAKOUT_STALLED_BACK_INSIDE_WITH_FADING_VOLUME": "突破停滞、退回区间且缩量",
     "OBSERVED_EXTREME_MINUS_2ATR_COST_COVERED": "按观测极值与 2 ATR 收紧止损，估计可覆盖成本",
+    "OBSERVED_EXTREME_MINUS_2_5ATR_COST_COVERED": "盈利达 1R 后按观测极值与 2.5 ATR 收紧止损，估计可覆盖成本",
     "DAILY_EQUITY_LOSS_LIMIT": "触发每日权益亏损限制",
 }
 

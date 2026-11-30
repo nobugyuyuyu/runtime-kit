@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Standalone V8.2 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.3 paper trader. Python 3.9+, standard library, no real orders.
 
-Port of portfolio-v82.mjs / portfolio-v7.mjs with exit-v81.mjs (v81_review).
+Evolved from V8.2 (portfolio-v82 / exit-v81) with 1H trend alignment, 24h direction
+alignment, 1H breakout window, 2% minimum stop, 1R-activated 2.5 ATR trailing stop,
+15m EMA50 trend exit, pre-profit partial close, and R-filtered + per-symbol cooldown.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -31,17 +33,23 @@ import feishu_card
 from request_limits import RequestLimits
 
 
-VERSION = "V8.2-candidate"
-SCHEMA = "bian-python-v82-1"
+VERSION = "V8.3-candidate"
+SCHEMA = "bian-python-v83-1"
+EXIT_VARIANT = "v83_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
+HOUR_BAR = 12 * BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              tradeRisk=0.02, portfolioRisk=0.08, sameSideRisk=0.06,
              tradeMargin=0.10, portfolioMargin=0.40, leverage=15,
-             dailyLoss=0.15, stopAtr=2, stopFraction=0.01,
+             dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
+             trailAtr=2.5, trailActivateR=1.0, breakoutBars=12,
+             align24h=True, require1hTrend=True, exit15mSlow=True,
+             partialOnlyBeforeProfit=True,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
-             gapMs=180000, lossCount=4, cooldownMs=1800000)
+             gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
+             cooldownMs=1800000, symbolCooldownMs=1800000)
 BAR_FIELDS = ("openTime", "closeTime", "open", "high", "low", "close", "volume")
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
 SCAN_LOG_BYTES = 8 * 1024 * 1024
@@ -106,8 +114,8 @@ def margin_of(position):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v82-" + str(uuid.uuid4()),
-                portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant="v81_review",
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v83-" + str(uuid.uuid4()),
+                portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
                 lossStreak=0, cooldownUntil=0, daily=None, pendingDailyLiquidation=False,
@@ -117,7 +125,7 @@ def new_state(timestamp):
 def validate_state(state):
     if (state.get("schema") != SCHEMA or state.get("mode") != "PAPER_ONLY"
             or state.get("portfolioVersion") != VERSION or state.get("portfolioRules") != RULES
-            or state.get("exitVariant") != "v81_review"):
+            or state.get("exitVariant") != EXIT_VARIANT):
         raise ValueError("Not this Python paper ledger; refusing conversion or changed rules")
     if not finite(state.get("balance")) or state.get("runStatus") not in ("PAUSED", "RUNNING"):
         raise ValueError("Invalid account")
@@ -188,9 +196,10 @@ def budget(state, quotes, timestamp):
                 positionCountLimit=None, sameSideCountLimit=None)
 
 
-def signal_for(state, q, timestamp):
+def signal_for(state, q, timestamp, change_pct=None):
     c, common = q.get("candle", {}), []
-    positive = ("atr", "ema5", "ema15fast", "ema15slow", "close15", "priorHigh", "priorLow")
+    positive = ("atr", "ema5", "ema15fast", "ema15slow", "close15",
+                "ema1hfast", "ema1hslow", "close1h", "priorHigh", "priorLow")
     if (any(not finite(q.get(k)) or q[k] <= 0 for k in positive)
             or any(not finite(q.get(k)) for k in ("volumeRatio", "spread")) or q["spread"] < 0
             or any(not finite(c.get(k)) or c[k] <= 0 for k in ("open", "high", "low", "close"))
@@ -208,9 +217,14 @@ def signal_for(state, q, timestamp):
         common.append("TRIGGER_ALREADY_USED")
     if q["spread"] > 0.0015:
         common.append("SPREAD_TOO_WIDE")
+    change = q.get("changePct") if change_pct is None else change_pct
     reasons, matches = {}, []
     for side in ("LONG", "SHORT"):
         d, failed = direction(side), list(common)
+        if RULES["align24h"] and change is not None and (not finite(change) or d * change <= 0):
+            failed.append("24H_CHANGE_NOT_ALIGNED")
+        if RULES["require1hTrend"] and not (d * (q["close1h"] - q["ema1hfast"]) > 0 and d * (q["ema1hfast"] - q["ema1hslow"]) > 0):
+            failed.append("1H_TREND_NOT_ALIGNED")
         if not (d * (q["close15"] - q["ema15fast"]) > 0 and d * (q["ema15fast"] - q["ema15slow"]) > 0):
             failed.append("15M_TREND_NOT_ALIGNED")
         if not (d * (c["close"] - c["open"]) > 0 and d * (c["close"] - q["ema5"]) > 0):
@@ -253,7 +267,8 @@ def size_order(state, q, setup, quotes, timestamp):
         return None
     capital, d = min(state["balance"], t["equity"]), direction(setup["side"])
     i, entry = state["markets"][q["symbol"]]["instrument"], fill_at(setup["side"], q)
-    distance = max(2 * q["atr"], 0.01 * entry, d * (entry - setup["stopAnchor"]) + 0.25 * q["atr"])
+    distance = max(RULES["stopAtr"] * q["atr"], RULES["stopFraction"] * entry,
+                   d * (entry - setup["stopAnchor"]) + 0.25 * q["atr"])
     stop = round_stop(entry - d * distance, setup["side"], i["tick"])
     distance = d * (entry - stop)
     if stop <= 0 or distance <= 0:
@@ -313,6 +328,7 @@ def confirmed_pivot(store, side, timestamp):
 
 def initialize_exit(p, q, history=None):
     st = dict(bars=copy.deepcopy((history or {}).get("bars", {})), revisions=0, partialTaken=False,
+              stopMoved=False,
               level=None, bestExecutable=q["bid"] if p["side"] == "LONG" else q["ask"],
               breakoutLevel=(q["priorHigh"] if p["side"] == "LONG" else q["priorLow"]) if p["entryType"] == "TREND_BREAKOUT" else None,
               reviewEvaluations=0, lastReviewBar=None)
@@ -320,7 +336,7 @@ def initialize_exit(p, q, history=None):
     level = confirmed_pivot(st, p["side"], q["time"])
     if level and direction(p["side"]) * (p["entry"] - level["price"]) > 0:
         st["level"] = level
-    p["structureExit"], p["exitStrategyVersion"] = st, "V8.1-candidate"
+    p["structureExit"], p["exitStrategyVersion"] = st, VERSION
 
 
 def expected_net_at_stop(p, stop):
@@ -354,10 +370,14 @@ def decide_exit(p, q):
     st["bestExecutable"] = (max if d > 0 else min)(st["bestExecutable"], executable)
     if not finite(q.get("atr")) or q["atr"] <= 0:
         raise ValueError("Missing closed-bar volatility")
-    proposed = round_stop(st["bestExecutable"] - d * 2 * q["atr"], p["side"], p["instrument"]["tick"])
-    protection = proposed if proposed > 0 and d * (proposed - p["stop"]) > 0 and expected_net_at_stop(p, proposed) > 0 else None
+    favorable = d * (st["bestExecutable"] - p["entry"])
+    activated = favorable >= RULES["trailActivateR"] * p["initialDistance"]
+    proposed = round_stop(st["bestExecutable"] - d * RULES["trailAtr"] * q["atr"], p["side"], p["instrument"]["tick"])
+    protection = (proposed if activated and proposed > 0 and d * (proposed - p["stop"]) > 0
+                  and expected_net_at_stop(p, proposed) > 0 else None)
     reason = None
-    if not st["partialTaken"] and q["candle"]["closeTime"] > p["triggerCloseTime"]:
+    allow_partial = not st["partialTaken"] and not (RULES["partialOnlyBeforeProfit"] and st.get("stopMoved"))
+    if allow_partial and q["candle"]["closeTime"] > p["triggerCloseTime"]:
         if st["level"] and d * (q["candle"]["close"] - st["level"]["price"]) < 0:
             reason = "SHORT_TERM_STRUCTURE_WEAKENED"
         elif stalled_breakout(p, q):
@@ -371,7 +391,7 @@ def decide_exit(p, q):
 def record(state, q, event_type, quotes, **details):
     t = totals(state, quotes, q["time"])
     event = dict(id=str(uuid.uuid4()), accountId=state["accountId"], mode="PAPER_ONLY", portfolioVersion=VERSION,
-                 exitVariant="v81_review", type=event_type, time=q["time"], localTime=local_time(q["time"]),
+                 exitVariant=EXIT_VARIANT, type=event_type, time=q["time"], localTime=local_time(q["time"]),
                  symbol=q["symbol"], balance=state["balance"], equity=t["equity"], **details)
     state["events"].append(event)
 
@@ -414,7 +434,15 @@ def close_position(state, q, quotes, reason, fraction=1):
     p["qty"] = round(p["qty"] - qty, 12)
     complete = p["qty"] == 0
     if complete:
-        state["lossStreak"] = state["lossStreak"] + 1 if p["tradeNet"] < 0 else 0
+        orig_qty = p.get("originalQty", qty)
+        est_risk = orig_qty * (p["initialDistance"] + p["entry"] * (2 * FEE + 2 * SLIP))
+        significant_loss = p["tradeNet"] < 0 and (-p["tradeNet"] >= RULES["lossRiskThreshold"] * est_risk)
+        if significant_loss:
+            state["lossStreak"] += 1
+            market = state["markets"].setdefault(q["symbol"], dict(lastValidCheck=None, lastEntryCandle=None))
+            market["cooldownUntil"] = max(market.get("cooldownUntil", 0), q["time"] + RULES["symbolCooldownMs"])
+        elif p["tradeNet"] > 0:
+            state["lossStreak"] = 0
         if state["lossStreak"] >= RULES["lossCount"]:
             state["cooldownUntil"] = max(state["cooldownUntil"], q["time"] + RULES["cooldownMs"])
             state["lossStreak"] = 0
@@ -431,12 +459,13 @@ def manage_position(state, q, quotes):
         return
     d, last = direction(p["side"]), state["markets"][q["symbol"]].get("lastValidCheck")
     executable = q["bid"] if d > 0 else q["ask"]
+    trend_line = q["ema15slow"] if RULES["exit15mSlow"] else q["ema15fast"]
     reason = None
     if last and q["time"] - last > RULES["gapMs"]:
         reason = "CHECK_GAP_OVER_3_MINUTES"
     elif d * (executable - p["stop"]) <= 0:
         reason = "OBSERVED_STOP_BREACH"
-    elif d * (q["close15"] - q["ema15fast"]) < 0:
+    elif d * (q["close15"] - trend_line) < 0:
         reason = "CONFIRMED_15M_TREND_LOST"
     if reason:
         return close_position(state, q, quotes, reason)
@@ -446,9 +475,11 @@ def manage_position(state, q, quotes):
         if d * (executable - stop) <= 0:
             return close_position(state, q, quotes, "OBSERVED_DYNAMIC_PROTECTION_BREACH")
         previous, p["stop"] = p["stop"], stop
+        p["structureExit"]["stopMoved"] = True
         record(state, q, "STOP_ADJUSTED", quotes, side=p["side"], previousStop=previous, stop=stop,
-               qty=p["qty"], entry=p["entry"], leverage=p["leverage"], reason="OBSERVED_EXTREME_MINUS_2ATR_COST_COVERED")
-    if action["reason"] and not p["structureExit"]["partialTaken"]:
+               qty=p["qty"], entry=p["entry"], leverage=p["leverage"], reason="OBSERVED_EXTREME_MINUS_2_5ATR_COST_COVERED")
+    allow_partial = not p["structureExit"]["partialTaken"] and not (RULES["partialOnlyBeforeProfit"] and p["structureExit"].get("stopMoved"))
+    if action["reason"] and allow_partial:
         if close_position(state, q, quotes, action["reason"], 0.5):
             p["structureExit"]["partialTaken"] = True
 
@@ -486,6 +517,8 @@ def entry_blockers(state, q, setup, quotes, timestamp, scan_gap):
         result.append("DAILY_HALT")
     if timestamp < state["cooldownUntil"]:
         result.append("LOSS_COOLDOWN")
+    if timestamp < (m.get("cooldownUntil") or 0):
+        result.append("SYMBOL_LOSS_COOLDOWN")
     if totals(state, quotes, timestamp)["equity"] is None:
         result.append("HELD_QUOTE_MISSING_OR_STALE")
     if not result and setup.get("side") and size_order(state, q, setup, quotes, timestamp) is None:
@@ -612,7 +645,7 @@ def scan(state, collector, clock=now_ms, stopped=lambda: False):
             q = quotes.get(row["symbol"])
             if q is None or row["symbol"] not in eligible:
                 continue
-            setup = signal_for(state, q, clock())
+            setup = signal_for(state, q, clock(), row.get("changePct"))
             rows.append(dict(row, volumeRatio=q["volumeRatio"], setup=setup,
                              blockers=entry_blockers(state, q, setup, quotes, clock(), scan_gap)))
     daily_guard(state, quotes, clock())
@@ -628,7 +661,7 @@ def scan(state, collector, clock=now_ms, stopped=lambda: False):
                     break
                 quotes[q["symbol"]] = q
                 daily_guard(state, quotes, clock())
-                setup = signal_for(state, q, clock())
+                setup = signal_for(state, q, clock(), candidate.get("changePct"))
                 blockers = entry_blockers(state, q, setup, quotes, clock(), False)
                 if any(setup.get(k) != candidate["setup"].get(k) for k in ("side", "entryType", "triggerCloseTime")):
                     blockers.append("SIGNAL_CHANGED_ON_REVALIDATION")
@@ -729,7 +762,7 @@ class BinancePublic:
         self.fetch = fetch or self.http_get
         self.limits = RequestLimits(clock)
         self.stopped = lambda: False
-        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.pool = ThreadPoolExecutor(max_workers=7)
 
     def close(self):
         self.pool.shutdown(wait=True)
@@ -809,7 +842,8 @@ class BinancePublic:
         requests = dict(time=("time", {}), book=("ticker/bookTicker", dict(symbol=symbol)),
                         premium=("premiumIndex", dict(symbol=symbol)),
                         five=("klines", dict(symbol=symbol, interval="5m", limit=100)),
-                        fifteen=("klines", dict(symbol=symbol, interval="15m", limit=100)))
+                        fifteen=("klines", dict(symbol=symbol, interval="15m", limit=100)),
+                        one_hour=("klines", dict(symbol=symbol, interval="1h", limit=100)))
         if position:
             requests["funding"] = ("fundingRate", dict(symbol=symbol, startTime=int(position["lastFundingTime"] + 1), limit=1000))
         raw = self.bundle(requests)
@@ -822,15 +856,20 @@ class BinancePublic:
         validate_quote(q, symbol, self.clock())
         if position and (not isinstance(q["funding"], list) or len(q["funding"]) >= 1000):
             raise ValueError("Missing or potentially truncated funding history")
-        five, fifteen = closed_candles(raw["five"], timestamp, BAR), closed_candles(raw["fifteen"], timestamp, 3 * BAR)
-        c5, c15 = [b["close"] for b in five], [b["close"] for b in fifteen]
+        five = closed_candles(raw["five"], timestamp, BAR)
+        fifteen = closed_candles(raw["fifteen"], timestamp, 3 * BAR)
+        one_hour = closed_candles(raw["one_hour"], timestamp, HOUR_BAR)
+        c5, c15, c1h = [b["close"] for b in five], [b["close"] for b in fifteen], [b["close"] for b in one_hour]
         mean_volume = sum(b["volume"] for b in five[-13:-1]) / 12
         if mean_volume <= 0:
             raise ValueError("No baseline trading volume")
+        lookback = RULES["breakoutBars"]
         q.update(spread=(q["ask"] - q["bid"]) / q["mark"], candle=five[-1], atr=atr(five), ema5=ema(c5, 20),
                  ema15fast=ema(c15, 20), ema15slow=ema(c15, 50), close15=c15[-1],
+                 ema1hfast=ema(c1h, 20), ema1hslow=ema(c1h, 50), close1h=c1h[-1],
                  pullback=dict(candle=five[-2], priorCandle=five[-3], ema=ema(c5[:-1], 20)),
-                 priorHigh=max(b["high"] for b in five[-7:-1]), priorLow=min(b["low"] for b in five[-7:-1]),
+                 priorHigh=max(b["high"] for b in five[-lookback - 1:-1]),
+                 priorLow=min(b["low"] for b in five[-lookback - 1:-1]),
                  volumeRatio=five[-1]["volume"] / mean_volume)
         return q
 
@@ -1151,7 +1190,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.2 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.3 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")
@@ -1176,7 +1215,8 @@ def main(argv=None):
             timestamp = now_ms()
             snapshot = saved_status_snapshot(state, timestamp) or dict(time=timestamp, balance=state["balance"],
                                                                       **totals(state, state["lastQuotes"], timestamp))
-            event = dict(id=str(uuid.uuid4()), type="TEST", time=timestamp, accountId=state["accountId"])
+            event = dict(id=str(uuid.uuid4()), type="TEST", time=timestamp, accountId=state["accountId"],
+                         portfolioVersion=state["portfolioVersion"])
             client = feishu_notify.FeishuClient(config)
             history = feishu_card.closing_history(events, state["accountId"], timestamp, bool(dropped))
             for index, part in enumerate(feishu_card.format_cards(event, snapshot, state["initialBalance"], history)):
