@@ -27,7 +27,7 @@ def quote(symbol="TEST0USDT", side="LONG", timestamp=NOW):
     short = side == "SHORT"
     return dict(symbol=symbol, time=timestamp, bid=99.75 if short else 100.21, ask=99.79 if short else 100.25,
                 mark=99.77 if short else 100.23, spread=0.0004, atr=1, volumeRatio=2,
-                changePct=-5.0 if short else 5.0,
+                fundingRate=0.0, changePct=-5.0 if short else 5.0,
                 ema5=100.5 if short else 99.5, ema15fast=101 if short else 99,
                 ema15slow=102 if short else 98, close15=100,
                 ema1hfast=101 if short else 99, ema1hslow=102 if short else 98, close1h=100,
@@ -518,7 +518,7 @@ class CollectorTests(unittest.TestCase):
         if endpoint == "ticker/bookTicker":
             return dict(symbol=symbol, time=NOW, bidPrice="100", askPrice="100.01")
         if endpoint == "premiumIndex":
-            return dict(symbol=symbol, time=NOW, markPrice="100")
+            return dict(symbol=symbol, time=NOW, markPrice="100", lastFundingRate="-0.0001")
         if endpoint == "klines":
             interval = {"5m": v.BAR, "15m": 3 * v.BAR, "1h": v.HOUR_BAR}[params["interval"]]
             return self.raw_bars(interval)
@@ -568,12 +568,12 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.closed_candles(raw, NOW, v.BAR)
 
-    def test_rank_only_eligible_fresh_top_ten_each_side(self):
+    def test_rank_only_eligible_fresh_top_fifteen_each_side(self):
         contracts, tickers = [], []
-        for n in range(30):
+        for n in range(40):
             symbol = "TEST%dUSDT" % n
             contracts.append(contract(symbol))
-            tickers.append(dict(symbol=symbol, priceChangePercent=str(n - 15), lastPrice="100", quoteVolume="10000000", closeTime=NOW))
+            tickers.append(dict(symbol=symbol, priceChangePercent=str(n - 20), lastPrice="100", quoteVolume="10000000", closeTime=NOW))
         contracts[-1]["underlyingType"] = "INDEX"
         tickers[0]["closeTime"] = NOW - 120001
         def fetch(endpoint, params):
@@ -581,9 +581,9 @@ class CollectorTests(unittest.TestCase):
         c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
         try:
             u = c.universe()
-            self.assertEqual(len(u["members"]), 20)
-            self.assertEqual(u["members"][0]["symbol"], "TEST28USDT")
-            self.assertEqual(u["members"][10]["symbol"], "TEST1USDT")
+            self.assertEqual(len(u["members"]), 30)
+            self.assertEqual(u["members"][0]["symbol"], "TEST38USDT")
+            self.assertEqual(u["members"][15]["symbol"], "TEST1USDT")
         finally:
             c.close()
 
@@ -917,6 +917,74 @@ class StrategyV84Tests(unittest.TestCase):
             self.assertEqual(q["mark"], 100)
         finally:
             c.close()
+
+
+class StrategyV85Tests(unittest.TestCase):
+    def test_v85_rejects_legacy_v84_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v84-1", portfolioVersion="V8.4-candidate", exitVariant="v84_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_zero_adverse_funding_filter_blocks_crowded_side_and_allows_favorable(self):
+        # LONG: positive funding (paying) blocked, zero or negative (receiving) allowed.
+        s, q = account(), quote(side="LONG")
+        q["fundingRate"] = 0.0001
+        res = v.signal_for(s, q, NOW)
+        self.assertIsNone(res["side"])
+        self.assertIn("ADVERSE_FUNDING_CROWDED", res["reasons"]["LONG"]["breakout"])
+        q["fundingRate"] = -0.0005
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "LONG")
+
+        # SHORT: negative funding (paying) blocked, zero or positive (receiving) allowed.
+        s, q = account(), quote(side="SHORT")
+        q["fundingRate"] = -0.0001
+        res = v.signal_for(s, q, NOW)
+        self.assertIsNone(res["side"])
+        self.assertIn("ADVERSE_FUNDING_CROWDED", res["reasons"]["SHORT"]["breakout"])
+        q["fundingRate"] = 0.0003
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "SHORT")
+
+    def test_collector_quote_parses_last_funding_rate_without_extra_endpoint(self):
+        c = v.BinancePublic(clock=lambda: NOW, fetch=CollectorTests().fetcher)
+        try:
+            q = c.quote("TEST0USDT", I)
+            self.assertEqual(q["fundingRate"], -0.0001)
+        finally:
+            c.close()
+
+    def test_fast_stop_scan_prefers_fresh_ws_quote_and_falls_back_to_rest_when_stale(self):
+        class CountingCollector:
+            def __init__(self, rest_q):
+                self.rest_q = rest_q
+                self.calls = []
+            def fast_quote(self, symbol, instrument):
+                self.calls.append(symbol)
+                return copy.deepcopy(self.rest_q)
+
+        # Fresh WS quote triggers immediate stop WITHOUT calling REST fast_quote.
+        s, p, q = fixture("LONG")
+        p["qty"] = p["originalQty"] = 2
+        ws_hit = dict(symbol=q["symbol"], time=NOW + 2000, bid=89.6, ask=89.7, mark=89.8,
+                      sourceTimes=dict(book=NOW + 2000, premium=NOW + 2000), funding=[], spread=0.001, source="WS")
+        c1 = CountingCollector(ws_hit)
+        res = v.fast_stop_scan(s, c1, clock=lambda: NOW + 2000, ws_quotes={q["symbol"]: ws_hit})
+        self.assertIsNotNone(res)
+        self.assertEqual(c1.calls, [])
+        self.assertEqual([e["reason"] for e in res["events"]], ["OBSERVED_STOP_BREACH"])
+        self.assertAlmostEqual(res["events"][0]["price"], 89.6 * (1 - v.SLIP))
+
+        # Stale WS quote (>30s old) is ignored and falls back to REST fast_quote.
+        s2, p2, q2 = fixture("LONG")
+        p2["qty"] = p2["originalQty"] = 2
+        stale_ws = dict(ws_hit, time=NOW - 40000, sourceTimes=dict(book=NOW - 40000, premium=NOW - 40000))
+        fresh_rest = dict(ws_hit, time=NOW + 5000, bid=89.4, ask=89.5, mark=89.7,
+                          sourceTimes=dict(book=NOW + 5000, premium=NOW + 5000), source="REST")
+        c2 = CountingCollector(fresh_rest)
+        res2 = v.fast_stop_scan(s2, c2, clock=lambda: NOW + 5000, ws_quotes={q2["symbol"]: stale_ws})
+        self.assertIsNotNone(res2)
+        self.assertEqual(c2.calls, [q2["symbol"]])
+        self.assertAlmostEqual(res2["events"][0]["price"], 89.4 * (1 - v.SLIP))
 
 
 if __name__ == "__main__":

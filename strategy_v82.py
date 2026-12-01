@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Standalone V8.4 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.5 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.3 with mark-price stop triggers, 10s fast stop checks for open
-positions, any-close 30m per-symbol cooldown, 1.0% minimum order risk (half of
-standard 2% risk, no dust orders), and pre-profit 5m structure partial close
-restricted to <= -0.3R drawdown.
+Evolved from V8.4 with Top-15 gainer/loser rankings, zero-adverse-funding entry
+filter (only trade with favorable/neutral funding), and public read-only WebSocket
+sub-second/1s mark-price stop monitoring backed by 10s REST fallback checks.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -31,17 +30,19 @@ from urllib.request import Request, urlopen
 import terminal_view
 import feishu_notify
 import feishu_card
+import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V8.4-candidate"
-SCHEMA = "bian-python-v84-1"
-EXIT_VARIANT = "v84_review"
+VERSION = "V8.5-candidate"
+SCHEMA = "bian-python-v85-1"
+EXIT_VARIANT = "v85_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
+             rankSize=15, maxAdverseFundingRate=0.0, wsStopWatch=True,
              tradeRisk=0.02, minOrderRisk=0.01, portfolioRisk=0.08, sameSideRisk=0.06,
              tradeMargin=0.10, portfolioMargin=0.40, leverage=15,
              dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
@@ -116,7 +117,7 @@ def margin_of(position):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v84-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v85-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -203,7 +204,7 @@ def signal_for(state, q, timestamp, change_pct=None):
     positive = ("atr", "ema5", "ema15fast", "ema15slow", "close15",
                 "ema1hfast", "ema1hslow", "close1h", "priorHigh", "priorLow")
     if (any(not finite(q.get(k)) or q[k] <= 0 for k in positive)
-            or any(not finite(q.get(k)) for k in ("volumeRatio", "spread")) or q["spread"] < 0
+            or any(not finite(q.get(k)) for k in ("volumeRatio", "spread", "fundingRate")) or q["spread"] < 0
             or any(not finite(c.get(k)) or c[k] <= 0 for k in ("open", "high", "low", "close"))
             or c["low"] > min(c["open"], c["close"]) or c["high"] < max(c["open"], c["close"])):
         return dict(side=None, entryType=None, reasons={"data": ["INVALID_PRICE_DATA"]})
@@ -225,6 +226,8 @@ def signal_for(state, q, timestamp, change_pct=None):
         d, failed = direction(side), list(common)
         if RULES["align24h"] and change is not None and (not finite(change) or d * change <= 0):
             failed.append("24H_CHANGE_NOT_ALIGNED")
+        if RULES["maxAdverseFundingRate"] is not None and d * q["fundingRate"] > RULES["maxAdverseFundingRate"]:
+            failed.append("ADVERSE_FUNDING_CROWDED")
         if RULES["require1hTrend"] and not (d * (q["close1h"] - q["ema1hfast"]) > 0 and d * (q["ema1hfast"] - q["ema1hslow"]) > 0):
             failed.append("1H_TREND_NOT_ALIGNED")
         if not (d * (q["close15"] - q["ema15fast"]) > 0 and d * (q["ema15fast"] - q["ema15slow"]) > 0):
@@ -714,16 +717,35 @@ def scan(state, collector, clock=now_ms, stopped=lambda: False):
     return dict(summary=summary, evidence=list(quotes.values()), events=state["events"][event_start:])
 
 
-def fast_stop_scan(state, collector, clock=now_ms, stopped=lambda: False):
-    """Lightweight open-position stop check between 60s full scans; never opens new positions."""
+def fast_stop_scan(state, collector, clock=now_ms, stopped=lambda: False, ws_quotes=None):
+    """Lightweight open-position stop check between 60s full scans; never opens new positions.
+
+    Uses fresh public WebSocket quotes when supplied, falling back to REST `fast_quote`
+    for any held symbol lacking a valid live WS quote.
+    """
     validate_state(state)
     if state["runStatus"] != "RUNNING" or not state["positions"] or stopped():
         return None
-    if not hasattr(collector, "fast_quote"):
+    has_rest = hasattr(collector, "fast_quote")
+    if not ws_quotes and not has_rest:
         return None
     event_start = len(state["events"])
     held_symbols = list(state["positions"])
     quotes, errors, failed_held = {}, [], set()
+    need_rest = []
+
+    for symbol in held_symbols:
+        wq = ws_quotes.get(symbol) if isinstance(ws_quotes, dict) else None
+        if wq is not None:
+            try:
+                m = state["markets"][symbol]
+                validate_quote(wq, symbol, clock(), m.get("lastValidCheck"))
+                quotes[symbol] = copy.deepcopy(wq)
+                continue
+            except Exception:
+                pass
+        if has_rest:
+            need_rest.append(symbol)
 
     def collect_fast(symbol):
         m, p = state["markets"][symbol], state["positions"][symbol]
@@ -731,18 +753,19 @@ def fast_stop_scan(state, collector, clock=now_ms, stopped=lambda: False):
         validate_quote(q, symbol, clock(), m.get("lastValidCheck"))
         return q
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for offset in range(0, len(held_symbols), 4):
-            if stopped():
-                break
-            names = held_symbols[offset:offset + 4]
-            futures = [(name, pool.submit(collect_fast, name)) for name in names]
-            for name, future in futures:
-                try:
-                    quotes[name] = future.result()
-                except Exception as exc:
-                    errors.append(dict(symbol=name, time=clock(), message=str(exc)))
-                    failed_held.add(name)
+    if need_rest:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for offset in range(0, len(need_rest), 4):
+                if stopped():
+                    break
+                names = need_rest[offset:offset + 4]
+                futures = [(name, pool.submit(collect_fast, name)) for name in names]
+                for name, future in futures:
+                    try:
+                        quotes[name] = future.result()
+                    except Exception as exc:
+                        errors.append(dict(symbol=name, time=clock(), message=str(exc)))
+                        failed_held.add(name)
 
     daily_guard(state, quotes, clock())
     for symbol in held_symbols:
@@ -933,8 +956,9 @@ class BinancePublic:
                     rows.append(row)
             except (ValueError, KeyError):
                 continue
-        gainers = sorted((r for r in rows if r["changePct"] > 0), key=lambda r: (-r["changePct"], r["symbol"]))[:10]
-        losers = sorted((r for r in rows if r["changePct"] < 0), key=lambda r: (r["changePct"], r["symbol"]))[:10]
+        rank_size = RULES["rankSize"]
+        gainers = sorted((r for r in rows if r["changePct"] > 0), key=lambda r: (-r["changePct"], r["symbol"]))[:rank_size]
+        losers = sorted((r for r in rows if r["changePct"] < 0), key=lambda r: (r["changePct"], r["symbol"]))[:rank_size]
         if not gainers and not losers:
             raise ValueError("No fresh eligible contracts in rankings")
         return dict(time=timestamp, members=gainers + losers, contracts=contracts)
@@ -970,7 +994,8 @@ class BinancePublic:
         if any(raw[name]["symbol"] != symbol for name in ("book", "premium")):
             raise ValueError("Unexpected instrument in response")
         q = dict(symbol=symbol, time=timestamp, bid=number(raw["book"]["bidPrice"]), ask=number(raw["book"]["askPrice"]),
-                 mark=number(raw["premium"]["markPrice"]), sourceTimes=source_times, funding=raw.get("funding", []))
+                 mark=number(raw["premium"]["markPrice"]), fundingRate=number(raw["premium"]["lastFundingRate"]),
+                 sourceTimes=source_times, funding=raw.get("funding", []))
         validate_quote(q, symbol, self.clock())
         if position and (not isinstance(q["funding"], list) or len(q["funding"]) >= 1000):
             raise ValueError("Missing or potentially truncated funding history")
@@ -1249,14 +1274,24 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                 save_json(root / "state.json", state)
             def stopped():
                 return stop.is_set() or request.exists()
+            ws_stream = None
             try:
                 notifier = feishu_notify.FeishuNotifier(root, state["accountId"], save_json, feishu_config,
                                                        history_reader=lambda current: read_events(root, current))
                 notifier.start()
                 collector = collector_factory()
+                ws_alert = threading.Event()
                 if isinstance(collector, BinancePublic):
                     collector.stopped = stopped
                     collector.limits.restore(state.get("runtime", {}).get("api", {}))
+                    if RULES.get("wsStopWatch"):
+                        ws_stream = binance_ws.BinancePublicStream(alert_event=ws_alert)
+                        ws_stream.start()
+
+                def sync_ws_targets():
+                    if ws_stream is not None:
+                        ws_stream.set_positions({sym: (p["side"], p["stop"]) for sym, p in state["positions"].items()})
+
                 def publish_cycle(next_state, result, started_tick, free_bytes):
                     nonlocal state
                     next_state["runtime"] = dict(scanDurationSeconds=round(time.monotonic() - started_tick, 3),
@@ -1268,6 +1303,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                     next_state["runtime"]["feishuLocalError"] = notifier.last_log
                     commit_state(root, next_state)
                     state = next_state
+                    sync_ws_targets()
                     notifier.wake.set()
                     # Only committed events are printed. Archives are referenced by state.json.
                     snapshot = {k: result["summary"][k] for k in
@@ -1281,6 +1317,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                                    else terminal_view.format_errors(errors, timestamp_ms))
                         print(message, file=sys.stderr, flush=True)
 
+                sync_ws_targets()
                 while not stopped():
                     tick = time.monotonic()
                     free = check_storage(root)
@@ -1292,22 +1329,37 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                     deadline = tick + 60
                     fast_interval = RULES.get("fastStopCheckSec", 0)
                     next_fast = time.monotonic() + fast_interval if fast_interval > 0 else deadline
+                    last_ws_check = 0.0
                     while not stopped() and time.monotonic() < deadline:
                         now_mono = time.monotonic()
-                        if (fast_interval > 0 and state["positions"] and hasattr(collector, "fast_quote")
-                                and now_mono >= next_fast and deadline - now_mono >= 3):
+                        ws_triggered = (ws_stream is not None and ws_alert.is_set()
+                                        and state["positions"] and now_mono - last_ws_check >= 1.0)
+                        rest_due = (fast_interval > 0 and state["positions"] and hasattr(collector, "fast_quote")
+                                    and now_mono >= next_fast and deadline - now_mono >= 3)
+                        if ws_triggered or rest_due:
+                            if ws_triggered:
+                                ws_alert.clear()
+                                last_ws_check = now_mono
                             fast_tick = time.monotonic()
                             fast_free = check_storage(root)
                             fast_state = copy.deepcopy(state)
-                            fast_result = fast_stop_scan(fast_state, collector, stopped=stopped)
+                            ws_snap = ws_stream.snapshot() if ws_stream is not None else None
+                            fast_result = fast_stop_scan(fast_state, collector, stopped=stopped, ws_quotes=ws_snap)
                             if fast_result is not None:
                                 publish_cycle(fast_state, fast_result, fast_tick, fast_free)
-                            next_fast = time.monotonic() + fast_interval
+                            if rest_due:
+                                next_fast = time.monotonic() + fast_interval
                             continue
                         wait_until = min(deadline, next_fast) if (fast_interval > 0 and state["positions"] and hasattr(collector, "fast_quote")) else deadline
-                        stop.wait(min(0.25, max(0, wait_until - time.monotonic())))
+                        step = min(0.25, max(0, wait_until - time.monotonic()))
+                        if ws_stream is not None and state["positions"]:
+                            ws_alert.wait(step)
+                        else:
+                            stop.wait(step)
                     # Overruns skip missed intervals; never overlap or replay checks.
             finally:
+                if ws_stream:
+                    ws_stream.close()
                 if notifier:
                     notifier.close()
                 # A replace may succeed before directory fsync or log output fails.
@@ -1326,7 +1378,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.4 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.5 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")
