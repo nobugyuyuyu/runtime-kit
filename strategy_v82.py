@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone V8.3 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.4 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.2 (portfolio-v82 / exit-v81) with 1H trend alignment, 24h direction
-alignment, 1H breakout window, 2% minimum stop, 1R-activated 2.5 ATR trailing stop,
-15m EMA50 trend exit, pre-profit partial close, and R-filtered + per-symbol cooldown.
+Evolved from V8.3 with mark-price stop triggers, 10s fast stop checks for open
+positions, any-close 30m per-symbol cooldown, 1.0% minimum order risk (half of
+standard 2% risk, no dust orders), and pre-profit 5m structure partial close
+restricted to <= -0.3R drawdown.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -33,23 +34,24 @@ import feishu_card
 from request_limits import RequestLimits
 
 
-VERSION = "V8.3-candidate"
-SCHEMA = "bian-python-v83-1"
-EXIT_VARIANT = "v83_review"
+VERSION = "V8.4-candidate"
+SCHEMA = "bian-python-v84-1"
+EXIT_VARIANT = "v84_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
-             tradeRisk=0.02, portfolioRisk=0.08, sameSideRisk=0.06,
+             tradeRisk=0.02, minOrderRisk=0.01, portfolioRisk=0.08, sameSideRisk=0.06,
              tradeMargin=0.10, portfolioMargin=0.40, leverage=15,
              dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
              trailAtr=2.5, trailActivateR=1.0, breakoutBars=12,
              align24h=True, require1hTrend=True, exit15mSlow=True,
-             partialOnlyBeforeProfit=True,
+             partialOnlyBeforeProfit=True, partialMaxR=-0.3,
+             stopTriggerPrice="MARK", fastStopCheckSec=10,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
              gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
-             cooldownMs=1800000, symbolCooldownMs=1800000)
+             cooldownMs=1800000, symbolCooldownMs=1800000, symbolCooldownOnAnyClose=True)
 BAR_FIELDS = ("openTime", "closeTime", "open", "high", "low", "close", "volume")
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
 SCAN_LOG_BYTES = 8 * 1024 * 1024
@@ -114,7 +116,7 @@ def margin_of(position):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v83-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v84-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -289,9 +291,12 @@ def size_order(state, q, setup, quotes, timestamp):
                          cap(RULES["portfolioMargin"], t["margin"], entry / leverage), i["maxQty"]), i["step"])
     if qty <= 0 or qty < i["minQty"] or qty * entry < i["minNotional"]:
         return None
+    estimated_risk = qty * unit_risk
+    if RULES["minOrderRisk"] > 0 and estimated_risk < capital * RULES["minOrderRisk"] - 1e-12:
+        return None
     return dict(entry=entry, stop=stop, distance=distance, qty=qty, leverage=leverage,
                 fee=qty * entry * FEE, margin=qty * entry / leverage,
-                plannedRisk=capital * RULES["tradeRisk"], estimatedRisk=qty * unit_risk)
+                plannedRisk=capital * RULES["tradeRisk"], estimatedRisk=estimated_risk)
 
 
 def ingest_bars(store, q):
@@ -326,10 +331,16 @@ def confirmed_pivot(store, side, timestamp):
     return latest
 
 
+def stop_trigger_price(p, q):
+    if RULES["stopTriggerPrice"] == "MARK":
+        return q["mark"]
+    return q["bid"] if direction(p["side"]) > 0 else q["ask"]
+
+
 def initialize_exit(p, q, history=None):
     st = dict(bars=copy.deepcopy((history or {}).get("bars", {})), revisions=0, partialTaken=False,
               stopMoved=False,
-              level=None, bestExecutable=q["bid"] if p["side"] == "LONG" else q["ask"],
+              level=None, bestExecutable=stop_trigger_price(p, q),
               breakoutLevel=(q["priorHigh"] if p["side"] == "LONG" else q["priorLow"]) if p["entryType"] == "TREND_BREAKOUT" else None,
               reviewEvaluations=0, lastReviewBar=None)
     ingest_bars(st, q)
@@ -366,8 +377,8 @@ def stalled_breakout(p, q):
 def decide_exit(p, q):
     st, d = p["structureExit"], direction(p["side"])
     ingest_bars(st, q)
-    executable = q["bid"] if d > 0 else q["ask"]
-    st["bestExecutable"] = (max if d > 0 else min)(st["bestExecutable"], executable)
+    trigger = stop_trigger_price(p, q)
+    st["bestExecutable"] = (max if d > 0 else min)(st["bestExecutable"], trigger)
     if not finite(q.get("atr")) or q["atr"] <= 0:
         raise ValueError("Missing closed-bar volatility")
     favorable = d * (st["bestExecutable"] - p["entry"])
@@ -376,7 +387,10 @@ def decide_exit(p, q):
     protection = (proposed if activated and proposed > 0 and d * (proposed - p["stop"]) > 0
                   and expected_net_at_stop(p, proposed) > 0 else None)
     reason = None
-    allow_partial = not st["partialTaken"] and not (RULES["partialOnlyBeforeProfit"] and st.get("stopMoved"))
+    current_r = d * (q["candle"]["close"] - p["entry"]) / p["initialDistance"]
+    allow_partial = (not st["partialTaken"]
+                     and not (RULES["partialOnlyBeforeProfit"] and st.get("stopMoved"))
+                     and current_r <= RULES["partialMaxR"])
     if allow_partial and q["candle"]["closeTime"] > p["triggerCloseTime"]:
         if st["level"] and d * (q["candle"]["close"] - st["level"]["price"]) < 0:
             reason = "SHORT_TERM_STRUCTURE_WEAKENED"
@@ -439,10 +453,11 @@ def close_position(state, q, quotes, reason, fraction=1):
         significant_loss = p["tradeNet"] < 0 and (-p["tradeNet"] >= RULES["lossRiskThreshold"] * est_risk)
         if significant_loss:
             state["lossStreak"] += 1
-            market = state["markets"].setdefault(q["symbol"], dict(lastValidCheck=None, lastEntryCandle=None))
-            market["cooldownUntil"] = max(market.get("cooldownUntil", 0), q["time"] + RULES["symbolCooldownMs"])
         elif p["tradeNet"] > 0:
             state["lossStreak"] = 0
+        if significant_loss or RULES["symbolCooldownOnAnyClose"]:
+            market = state["markets"].setdefault(q["symbol"], dict(lastValidCheck=None, lastEntryCandle=None))
+            market["cooldownUntil"] = max(market.get("cooldownUntil", 0), q["time"] + RULES["symbolCooldownMs"])
         if state["lossStreak"] >= RULES["lossCount"]:
             state["cooldownUntil"] = max(state["cooldownUntil"], q["time"] + RULES["cooldownMs"])
             state["lossStreak"] = 0
@@ -458,12 +473,12 @@ def manage_position(state, q, quotes):
     if not p:
         return
     d, last = direction(p["side"]), state["markets"][q["symbol"]].get("lastValidCheck")
-    executable = q["bid"] if d > 0 else q["ask"]
+    trigger = stop_trigger_price(p, q)
     trend_line = q["ema15slow"] if RULES["exit15mSlow"] else q["ema15fast"]
     reason = None
     if last and q["time"] - last > RULES["gapMs"]:
         reason = "CHECK_GAP_OVER_3_MINUTES"
-    elif d * (executable - p["stop"]) <= 0:
+    elif d * (trigger - p["stop"]) <= 0:
         reason = "OBSERVED_STOP_BREACH"
     elif d * (q["close15"] - trend_line) < 0:
         reason = "CONFIRMED_15M_TREND_LOST"
@@ -472,7 +487,7 @@ def manage_position(state, q, quotes):
     action = decide_exit(p, q)
     stop = action["protectiveStop"]
     if stop is not None and d * (stop - p["stop"]) >= p["instrument"]["tick"] * 0.99:
-        if d * (executable - stop) <= 0:
+        if d * (trigger - stop) <= 0:
             return close_position(state, q, quotes, "OBSERVED_DYNAMIC_PROTECTION_BREACH")
         previous, p["stop"] = p["stop"], stop
         p["structureExit"]["stopMoved"] = True
@@ -699,6 +714,94 @@ def scan(state, collector, clock=now_ms, stopped=lambda: False):
     return dict(summary=summary, evidence=list(quotes.values()), events=state["events"][event_start:])
 
 
+def fast_stop_scan(state, collector, clock=now_ms, stopped=lambda: False):
+    """Lightweight open-position stop check between 60s full scans; never opens new positions."""
+    validate_state(state)
+    if state["runStatus"] != "RUNNING" or not state["positions"] or stopped():
+        return None
+    if not hasattr(collector, "fast_quote"):
+        return None
+    event_start = len(state["events"])
+    held_symbols = list(state["positions"])
+    quotes, errors, failed_held = {}, [], set()
+
+    def collect_fast(symbol):
+        m, p = state["markets"][symbol], state["positions"][symbol]
+        q = collector.fast_quote(symbol, p["instrument"])
+        validate_quote(q, symbol, clock(), m.get("lastValidCheck"))
+        return q
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for offset in range(0, len(held_symbols), 4):
+            if stopped():
+                break
+            names = held_symbols[offset:offset + 4]
+            futures = [(name, pool.submit(collect_fast, name)) for name in names]
+            for name, future in futures:
+                try:
+                    quotes[name] = future.result()
+                except Exception as exc:
+                    errors.append(dict(symbol=name, time=clock(), message=str(exc)))
+                    failed_held.add(name)
+
+    daily_guard(state, quotes, clock())
+    for symbol in held_symbols:
+        if stopped():
+            break
+        q = quotes.get(symbol)
+        p = state["positions"].get(symbol)
+        if not q or not p:
+            continue
+        try:
+            validate_quote(q, symbol, clock())
+            d = direction(p["side"])
+            last = state["markets"][symbol].get("lastValidCheck")
+            trigger = stop_trigger_price(p, q)
+            if state["pendingDailyLiquidation"]:
+                close_position(state, q, quotes, "DAILY_EQUITY_LOSS_LIMIT")
+            elif last and q["time"] - last > RULES["gapMs"]:
+                close_position(state, q, quotes, "CHECK_GAP_OVER_3_MINUTES")
+            elif d * (trigger - p["stop"]) <= 0:
+                close_position(state, q, quotes, "OBSERVED_STOP_BREACH")
+        except Exception as exc:
+            failed_held.add(symbol)
+            quotes.pop(symbol, None)
+            errors.append(dict(symbol=symbol, time=clock(), message=str(exc)))
+    if not state["positions"]:
+        state["pendingDailyLiquidation"] = False
+    daily_guard(state, quotes, clock())
+    if state["pendingDailyLiquidation"] and not stopped():
+        for symbol in list(state["positions"]):
+            if stopped():
+                break
+            q = quotes.get(symbol)
+            if q:
+                try:
+                    validate_quote(q, symbol, clock())
+                    close_position(state, q, quotes, "DAILY_EQUITY_LOSS_LIMIT")
+                except Exception as exc:
+                    failed_held.add(symbol)
+                    errors.append(dict(symbol=symbol, time=clock(), message=str(exc)))
+        if not state["positions"]:
+            state["pendingDailyLiquidation"] = False
+
+    new_events = state["events"][event_start:]
+    if not new_events or stopped():
+        return None
+    timestamp = clock()
+    for symbol, q in quotes.items():
+        if symbol not in failed_held:
+            state["markets"][symbol]["lastValidCheck"] = q["time"]
+            state["lastQuotes"][symbol] = {k: q[k] for k in ("symbol", "time", "mark", "sourceTimes") if k in q}
+    t = totals(state, quotes, timestamp)
+    summary = dict(time=timestamp, localTime=local_time(timestamp), balance=state["balance"], **t,
+                   budget=budget(state, quotes, timestamp), scanGap=False, fastStopCheck=True,
+                   errors=errors, candidates=[], checkedSymbols=list(quotes), rankingSymbols=[],
+                   status="partial" if errors else "ok")
+    state["lastSummary"] = summary
+    return dict(summary=summary, evidence=list(quotes.values()), events=new_events)
+
+
 def parse_instrument(item):
     filters = {x["filterType"]: x for x in item["filters"]}
     lot, market, price, minimum = (filters[k] for k in ("LOT_SIZE", "MARKET_LOT_SIZE", "PRICE_FILTER", "MIN_NOTIONAL"))
@@ -835,6 +938,21 @@ class BinancePublic:
         if not gainers and not losers:
             raise ValueError("No fresh eligible contracts in rankings")
         return dict(time=timestamp, members=gainers + losers, contracts=contracts)
+
+    def fast_quote(self, symbol, instrument):
+        if not valid_symbol(symbol):
+            raise ValueError("Invalid symbol")
+        raw = self.bundle(dict(time=("time", {}), book=("ticker/bookTicker", dict(symbol=symbol)),
+                               premium=("premiumIndex", dict(symbol=symbol))))
+        timestamp = number(raw["time"]["serverTime"])
+        source_times = {name: number(raw[name]["time"]) for name in ("book", "premium")}
+        if any(raw[name]["symbol"] != symbol for name in ("book", "premium")):
+            raise ValueError("Unexpected instrument in response")
+        q = dict(symbol=symbol, time=timestamp, bid=number(raw["book"]["bidPrice"]), ask=number(raw["book"]["askPrice"]),
+                 mark=number(raw["premium"]["markPrice"]), sourceTimes=source_times, funding=[])
+        validate_quote(q, symbol, self.clock())
+        q["spread"] = (q["ask"] - q["bid"]) / q["mark"]
+        return q
 
     def quote(self, symbol, instrument, position=None):
         if not valid_symbol(symbol):
@@ -1139,13 +1257,10 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                 if isinstance(collector, BinancePublic):
                     collector.stopped = stopped
                     collector.limits.restore(state.get("runtime", {}).get("api", {}))
-                while not stopped():
-                    tick = time.monotonic()
-                    free = check_storage(root)
-                    next_state = copy.deepcopy(state)
-                    result = scan(next_state, collector, stopped=stopped)
-                    next_state["runtime"] = dict(scanDurationSeconds=round(time.monotonic() - tick, 3),
-                                                 completedAt=now_ms(), freeDiskBytes=free)
+                def publish_cycle(next_state, result, started_tick, free_bytes):
+                    nonlocal state
+                    next_state["runtime"] = dict(scanDurationSeconds=round(time.monotonic() - started_tick, 3),
+                                                 completedAt=now_ms(), freeDiskBytes=free_bytes)
                     if isinstance(collector, BinancePublic):
                         next_state["runtime"]["api"] = collector.limits.snapshot()
                     notifier.stage(next_state, result)
@@ -1165,11 +1280,32 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
                         message = (json_text(dict(time=timestamp_ms, errors=errors)) if output_format == "json"
                                    else terminal_view.format_errors(errors, timestamp_ms))
                         print(message, file=sys.stderr, flush=True)
+
+                while not stopped():
+                    tick = time.monotonic()
+                    free = check_storage(root)
+                    next_state = copy.deepcopy(state)
+                    result = scan(next_state, collector, stopped=stopped)
+                    publish_cycle(next_state, result, tick, free)
                     if once:
                         break
                     deadline = tick + 60
+                    fast_interval = RULES.get("fastStopCheckSec", 0)
+                    next_fast = time.monotonic() + fast_interval if fast_interval > 0 else deadline
                     while not stopped() and time.monotonic() < deadline:
-                        stop.wait(min(0.25, max(0, deadline - time.monotonic())))
+                        now_mono = time.monotonic()
+                        if (fast_interval > 0 and state["positions"] and hasattr(collector, "fast_quote")
+                                and now_mono >= next_fast and deadline - now_mono >= 3):
+                            fast_tick = time.monotonic()
+                            fast_free = check_storage(root)
+                            fast_state = copy.deepcopy(state)
+                            fast_result = fast_stop_scan(fast_state, collector, stopped=stopped)
+                            if fast_result is not None:
+                                publish_cycle(fast_state, fast_result, fast_tick, fast_free)
+                            next_fast = time.monotonic() + fast_interval
+                            continue
+                        wait_until = min(deadline, next_fast) if (fast_interval > 0 and state["positions"] and hasattr(collector, "fast_quote")) else deadline
+                        stop.wait(min(0.25, max(0, wait_until - time.monotonic())))
                     # Overruns skip missed intervals; never overlap or replay checks.
             finally:
                 if notifier:
@@ -1190,7 +1326,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.3 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.4 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")

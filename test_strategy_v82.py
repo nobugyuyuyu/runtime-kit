@@ -188,14 +188,18 @@ class StrategyTests(unittest.TestCase):
         for side in ("LONG", "SHORT"):
             s, q = account(), quote(side=side)
             opposite = "SHORT" if side == "LONG" else "LONG"
+            # Residual budget < 1.0% (4 U) is rejected as a dust order.
             p = position("TEST1USDT", opposite, 23.999 / 1.16, 1)
             p["leverage"] = 15
             s["positions"][p["symbol"]] = p
             qs = {q["symbol"]: q, p["symbol"]: dict(quote(p["symbol"]), mark=100)}
             setup = dict(side=side, stopAnchor=99 if side == "LONG" else 101)
+            self.assertIsNone(v.size_order(s, q, setup, qs, NOW))
+            # With >= 1.0% remaining budget, order fills cleanly within all caps and without netting.
+            p["qty"] = 19 / 1.16
             order = v.size_order(s, q, setup, qs, NOW)
             self.assertIsNotNone(order)
-            self.assertLess(order["estimatedRisk"], 1)
+            self.assertGreaterEqual(order["estimatedRisk"], 4.0)
             self.assert_caps(s, qs, order, side)
             p["qty"] = 24 / 1.16
             self.assertIsNone(v.size_order(s, q, setup, qs, NOW))
@@ -232,7 +236,7 @@ class StrategyTests(unittest.TestCase):
         for reason in ("OBSERVED_STOP_BREACH", "CONFIRMED_15M_TREND_LOST", "CHECK_GAP_OVER_3_MINUTES"):
             s, p, q = fixture()
             if reason == "OBSERVED_STOP_BREACH":
-                q["bid"] = 89
+                q.update(bid=89, mark=89)
             elif reason == "CONFIRMED_15M_TREND_LOST":
                 q["close15"] = 99
             else:
@@ -246,12 +250,14 @@ class StrategyTests(unittest.TestCase):
         for side in ("LONG", "SHORT"):
             s, p, q = fixture(side)
             # Below 1R (initialDistance=10): favorable move of 4 does NOT activate trailing yet.
-            q.update(bid=104 if side == "LONG" else 95.99, ask=104.01 if side == "LONG" else 96)
+            q.update(bid=104 if side == "LONG" else 95.99, ask=104.01 if side == "LONG" else 96,
+                     mark=104 if side == "LONG" else 96)
             apply(s, q)
             self.assertEqual(p["stop"], 90 if side == "LONG" else 110)
             self.assertFalse(p["structureExit"]["stopMoved"])
             # Reach >= 1R (favorable move of 10): trailing activates at best -/+ 2.5*ATR (2.5).
-            q.update(bid=110 if side == "LONG" else 89.99, ask=110.01 if side == "LONG" else 90)
+            q.update(bid=110 if side == "LONG" else 89.99, ask=110.01 if side == "LONG" else 90,
+                     mark=110 if side == "LONG" else 90)
             apply(s, q)
             self.assertEqual(p["stop"], 107.5 if side == "LONG" else 92.5)
             self.assertTrue(p["structureExit"]["stopMoved"])
@@ -261,14 +267,14 @@ class StrategyTests(unittest.TestCase):
             apply(s, q)
             self.assertEqual(p["stop"], old)
         s, p, q = fixture()
-        q.update(bid=100.1, ask=100.11)
+        q.update(bid=100.1, ask=100.11, mark=100.1)
         apply(s, q)
         self.assertEqual(p["stop"], 90)
 
     def test_crossed_new_protection_uses_current_fill_not_stop(self):
         s, p, q = fixture()
         p["structureExit"]["bestExecutable"] = 112
-        q.update(bid=109, ask=109.01)
+        q.update(bid=109, ask=109.01, mark=109)
         apply(s, q)
         self.assertEqual(s["events"][-1]["reason"], "OBSERVED_DYNAMIC_PROTECTION_BREACH")
         self.assertAlmostEqual(s["events"][-1]["price"], 109 * .9997)
@@ -277,9 +283,10 @@ class StrategyTests(unittest.TestCase):
         for side in ("LONG", "SHORT"):
             s, p, q = fixture(side)
             d = v.direction(side)
-            p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
+            p["structureExit"]["level"] = dict(price=100 - 2 * d, pivotCloseTime=0)
             q["time"] += v.BAR
-            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
+            # Drawdown of -0.4R (initialDistance=10, close at 96 / 104) meets <= -0.3R gate.
+            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 4 * d)
             apply(s, q)
             apply(s, q)
             self.assertEqual(p["qty"], 5)
@@ -294,11 +301,12 @@ class StrategyTests(unittest.TestCase):
         s, p, q = fixture(side)
         d = v.direction(side)
         end = q["candle"]["closeTime"] + 5 * v.BAR
-        bars = [bar(end - 2 * v.BAR, 100, 100, 100), bar(end - v.BAR, 100, 100, 80), bar(end, 100 - d, 100, 50)]
+        bars = [bar(end - 2 * v.BAR, 100, 100, 100), bar(end - v.BAR, 100, 100, 80), bar(end, 100 - 4 * d, 100, 50)]
         bars[0].update(high=102, low=98)
         bars[1].update(high=101, low=99)
-        bars[2].update(high=101, low=99)
-        q.update(time=end + 1001, candle=bars[2], pullback=dict(candle=bars[1], priorCandle=bars[0]), bid=100 - d, ask=100 - d + .01)
+        bars[2].update(high=101 if d > 0 else 104.5, low=95.5 if d > 0 else 99)
+        q.update(time=end + 1001, candle=bars[2], pullback=dict(candle=bars[1], priorCandle=bars[0]),
+                 bid=100 - 4 * d, ask=100 - 4 * d + .01, mark=100 - 4 * d)
         p["structureExit"]["breakoutLevel"] = 100 - .5 * d
         return s, p, q
 
@@ -313,7 +321,7 @@ class StrategyTests(unittest.TestCase):
             lambda p, q: p.update(openedAt=q["time"] - 600000),
             lambda p, q: q["candle"].update(high=103),
             lambda p, q: q["candle"].update(volume=150),
-            lambda p, q: p["structureExit"].update(breakoutLevel=98),
+            lambda p, q: p["structureExit"].update(breakoutLevel=95),
             lambda p, q: p.update(openedAt=q["pullback"]["candle"]["openTime"] + 1),
         ):
             s, p, q = self.stalled()
@@ -387,22 +395,35 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(s["cooldownUntil"], NOW + 1800000)
         self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
 
-    def test_scan_eight_small_positions_no_count_cap(self):
-        names = ["TEST%dUSDT" % n for n in range(8)]
+    def test_scan_seven_positions_no_count_cap(self):
+        # With portfolioRisk=8% (32 U) and minOrderRisk=1% (4 U), 4 LONG + 3 SHORT of ~4.3 U each = 7 positions.
+        names = ["TEST%dUSDT" % n for n in range(7)]
         s = account(names)
-        result = v.scan(s, FakeCollector(names, 1), clock=lambda: NOW)
-        self.assertEqual(len(s["positions"]), 8)
+        collector = FakeCollector(names, 2)
+        for n in range(4, 7):
+            collector.overrides[names[n]] = quote(names[n], "SHORT")
+        orig_universe = collector.universe
+        def mixed_universe():
+            u = orig_universe()
+            for row in u["members"]:
+                if row["symbol"] in names[4:]:
+                    row["changePct"] = -5.0
+            return u
+        collector.universe = mixed_universe
+        result = v.scan(s, collector, clock=lambda: NOW)
+        self.assertEqual(len(s["positions"]), 7)
         self.assertEqual(result["summary"]["status"], "ok")
         b = result["summary"]["budget"]
         self.assertLessEqual(b["riskUsed"], b["riskLimit"])
         self.assertLessEqual(b["sameSideUsed"]["LONG"], b["sameSideRiskLimit"])
+        self.assertLessEqual(b["sameSideUsed"]["SHORT"], b["sameSideRiskLimit"])
         self.assertLessEqual(b["marginUsed"], b["marginLimit"])
-        self.assertEqual(len(result["events"]), 8)
+        self.assertEqual(len(result["events"]), 7)
 
     def test_scan_serial_budget_and_first_observation(self):
         names = ["TEST%dUSDT" % n for n in range(30)]
         s = account(names)
-        result = v.scan(s, FakeCollector(names, 1), clock=lambda: NOW)
+        result = v.scan(s, FakeCollector(names, 2), clock=lambda: NOW)
         self.assertGreater(len(s["positions"]), 3)
         self.assertLess(len(s["positions"]), 30)
         b = result["summary"]["budget"]
@@ -766,41 +787,136 @@ class StrategyV83Tests(unittest.TestCase):
             s, p, q = fixture(side)
             d = v.direction(side)
             # First move >= 1R so protective stop moves into profit and sets stopMoved=True.
-            q.update(bid=111 if d > 0 else 88.99, ask=111.01 if d > 0 else 89)
+            q.update(bid=111 if d > 0 else 88.99, ask=111.01 if d > 0 else 89, mark=111 if d > 0 else 89)
             apply(s, q)
             self.assertTrue(p["structureExit"]["stopMoved"])
             # Now trigger a 5m structure-weakness candle while staying above the protective stop.
             p["structureExit"]["level"] = dict(price=110.5 if d > 0 else 89.5, pivotCloseTime=0)
             q["time"] += v.BAR
             q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 110 if d > 0 else 90)
-            q.update(bid=110 if d > 0 else 89.99, ask=110.01 if d > 0 else 90)
+            q.update(bid=110 if d > 0 else 89.99, ask=110.01 if d > 0 else 90, mark=110 if d > 0 else 90)
             apply(s, q)
             self.assertEqual(p["qty"], 10)
             self.assertFalse(p["structureExit"]["partialTaken"])
 
-    def test_minor_losses_do_not_trigger_cooldown_and_significant_loss_sets_symbol_cooldown(self):
+    def test_minor_losses_do_not_trigger_global_cooldown_and_any_close_sets_symbol_cooldown(self):
         s = account(["TEST0USDT", "TEST1USDT"])
-        # Four tiny losses (< 0.25R of ~101.6 U risk) must not trigger global or symbol cooldown.
+        # Four tiny losses (< 0.25R of ~101.6 U risk) must not trigger global cooldown,
+        # while any full close still sets 30m per-symbol cooldown on TEST0USDT only.
         for _ in range(4):
             p, q = position("TEST0USDT"), quote("TEST0USDT")
-            q.update(bid=99.5, ask=99.51)
+            q.update(bid=99.5, ask=99.51, mark=99.5)
             s["positions"]["TEST0USDT"] = p
             v.close_position(s, q, {"TEST0USDT": q}, "MINOR_LOSS")
         self.assertEqual(s["lossStreak"], 0)
         self.assertEqual(s["cooldownUntil"], 0)
-        self.assertEqual(s["markets"]["TEST0USDT"].get("cooldownUntil", 0), 0)
-        # One significant loss (>= 0.25R) sets 30m cooldown on TEST0USDT only, not TEST1USDT.
+        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
+        # Significant loss (>= 0.25R) increments lossStreak and sets 30m cooldown on TEST0USDT only.
         p, q = position("TEST0USDT"), quote("TEST0USDT")
-        q.update(bid=96, ask=96.01)
+        q.update(bid=96, ask=96.01, mark=96)
         s["positions"]["TEST0USDT"] = p
         v.close_position(s, q, {"TEST0USDT": q}, "REAL_LOSS")
         self.assertEqual(s["lossStreak"], 1)
         self.assertEqual(s["cooldownUntil"], 0)
-        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
         q0, q1 = quote("TEST0USDT"), quote("TEST1USDT")
         setup = dict(side="LONG", stopAnchor=99)
         self.assertIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q0, setup, {"TEST0USDT": q0}, NOW + 1000, False))
         self.assertNotIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q1, setup, {"TEST1USDT": q1}, NOW + 1000, False))
+
+
+class StrategyV84Tests(unittest.TestCase):
+    def test_v84_rejects_legacy_v83_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v83-1", portfolioVersion="V8.3-candidate", exitVariant="v83_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_mark_price_triggers_stop_while_fill_uses_executable_book_price(self):
+        for side in ("LONG", "SHORT"):
+            s, p, q = fixture(side)
+            d = v.direction(side)
+            # Book wick crosses stop (90 / 110), but mark stays safe (90.5 / 109.5) -> no stop triggered.
+            q.update(bid=89.5 if d > 0 else 110.49, ask=89.51 if d > 0 else 110.5, mark=90.5 if d > 0 else 109.5)
+            apply(s, q)
+            self.assertIn(p["symbol"], s["positions"])
+            self.assertFalse(s["events"])
+            # Now mark crosses stop -> triggers OBSERVED_STOP_BREACH and fills using book bid/ask with slippage.
+            q["mark"] = 89.9 if d > 0 else 110.1
+            apply(s, q)
+            self.assertNotIn(p["symbol"], s["positions"])
+            self.assertEqual(s["events"][-1]["reason"], "OBSERVED_STOP_BREACH")
+            expected_fill = (89.5 * (1 - v.SLIP)) if d > 0 else (110.5 * (1 + v.SLIP))
+            self.assertAlmostEqual(s["events"][-1]["price"], expected_fill)
+
+    def test_partial_close_requires_drawdown_at_or_below_minus_0_3r(self):
+        for side in ("LONG", "SHORT"):
+            s, p, q = fixture(side)
+            d = v.direction(side)
+            p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
+            q["time"] += v.BAR
+            # Close at -0.2R (initialDistance=10 -> 98 / 102): breaks pivot, but drawdown shallower than -0.3R -> NO partial.
+            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
+            apply(s, q)
+            self.assertEqual(p["qty"], 10)
+            self.assertFalse(p["structureExit"]["partialTaken"])
+            # Close at -0.35R (96.5 / 103.5): now <= -0.3R -> triggers 50% partial close.
+            q["time"] += v.BAR
+            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 3.5 * d)
+            apply(s, q)
+            self.assertEqual(p["qty"], 5)
+            self.assertTrue(p["structureExit"]["partialTaken"])
+
+    def test_winning_close_sets_per_symbol_cooldown_and_resets_loss_streak(self):
+        s, p, q = fixture("LONG")
+        s["lossStreak"] = 3
+        q.update(bid=112, ask=112.01, mark=112)
+        v.close_position(s, q, {q["symbol"]: q}, "PROFIT_CLOSE")
+        self.assertEqual(s["lossStreak"], 0)
+        self.assertEqual(s["cooldownUntil"], 0)
+        self.assertEqual(s["markets"][q["symbol"]]["cooldownUntil"], NOW + 1800000)
+
+    def test_fast_stop_scan_is_noop_when_safe_and_closes_within_fast_cycle_on_mark_breach(self):
+        class FastCollector:
+            def __init__(self, q_map):
+                self.q_map = q_map
+                self.calls = []
+            def fast_quote(self, symbol, instrument):
+                self.calls.append(symbol)
+                return copy.deepcopy(self.q_map[symbol])
+
+        s, p, q = fixture("LONG")
+        p["qty"] = 2
+        p["originalQty"] = 2
+        fast_safe = dict(symbol=q["symbol"], time=NOW + 10000, bid=99.0, ask=99.01, mark=99.0,
+                         sourceTimes=dict(book=NOW + 10000, premium=NOW + 10000), funding=[], spread=0.0001)
+        c_safe = FastCollector({q["symbol"]: fast_safe})
+        self.assertIsNone(v.fast_stop_scan(s, c_safe, clock=lambda: NOW + 10000))
+        self.assertEqual(c_safe.calls, [q["symbol"]])
+        self.assertIn(q["symbol"], s["positions"])
+        self.assertFalse(s["events"])
+
+        fast_hit = dict(fast_safe, time=NOW + 20000, bid=89.5, ask=89.51, mark=89.8,
+                        sourceTimes=dict(book=NOW + 20000, premium=NOW + 20000))
+        c_hit = FastCollector({q["symbol"]: fast_hit})
+        res = v.fast_stop_scan(s, c_hit, clock=lambda: NOW + 20000)
+        self.assertIsNotNone(res)
+        self.assertTrue(res["summary"]["fastStopCheck"])
+        self.assertEqual([e["reason"] for e in res["events"]], ["OBSERVED_STOP_BREACH"])
+        self.assertFalse(s["positions"])
+        self.assertAlmostEqual(res["events"][0]["price"], 89.5 * (1 - v.SLIP))
+
+    def test_fast_quote_uses_only_lightweight_public_endpoints(self):
+        seen = []
+        def fetch(endpoint, params):
+            seen.append(endpoint)
+            return CollectorTests().fetcher(endpoint, params)
+        c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
+        try:
+            q = c.fast_quote("TEST0USDT", I)
+            self.assertEqual(set(seen), {"time", "ticker/bookTicker", "premiumIndex"})
+            self.assertEqual(q["mark"], 100)
+        finally:
+            c.close()
 
 
 if __name__ == "__main__":
