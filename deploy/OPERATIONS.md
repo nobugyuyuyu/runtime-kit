@@ -13,11 +13,20 @@ sudo sh deploy/setup.sh
 sudo systemctl enable --now runtime-kit.service
 ```
 
+To run **V8.6 and V8.7 side-by-side** (isolated ledgers + pinned V8.6 code tree):
+
+```sh
+sudo sh deploy/setup-dual.sh
+sudo systemctl start runtime-kit.service        # V8.7 -> account-v87
+sudo systemctl start runtime-kit-v86.service    # V8.6 -> account-v86
+```
+
 The installer only installs and initializes missing data. Starting is a separate
 explicit command. The `runtime-kit` account has no login shell; code is root-owned
-in `/opt/runtime-kit`, V8.7 account data is in `/var/lib/runtime-kit/account-v87`
-(mode 0700). Any pre-existing V8.2/V8.3/V8.4 ledger is left untouched and is
-refused by V8.7 rule validation rather than converted.
+in `/opt/runtime-kit` (V8.7) and optionally `/opt/runtime-kit-v86` (pinned V8.6);
+account data is in `/var/lib/runtime-kit/account-v87` / `account-v86` (mode 0700).
+Any pre-existing older ledger is left untouched and is refused by newer rule
+validation rather than converted.
 Do not give it credentials or access to another application's files. Avoid
 reusing an existing privileged user named `runtime-kit`.
 
