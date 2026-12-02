@@ -34,7 +34,7 @@ jobs:
           import os
           import stat
           from pathlib import Path
-          path = Path('/var/lib/runtime-kit/account-v86/state.json')
+          path = Path('/var/lib/runtime-kit/account-v87/state.json')
           state = json.loads(path.read_text())
           assert state['balance'] == 400 and state['runStatus'] == 'PAUSED'
           assert not state['positions'] and not state['events']
@@ -56,7 +56,7 @@ jobs:
           import json
           import stat
           from pathlib import Path
-          state = json.loads(Path('/var/lib/runtime-kit/account-v86/state.json').read_text())
+          state = json.loads(Path('/var/lib/runtime-kit/account-v87/state.json').read_text())
           assert state['balance'] == 399.25 and state['runStatus'] == 'PAUSED'
           config = Path('/etc/runtime-kit/feishu.json')
           assert json.loads(config.read_text())['secret'] == 'offline-preservation-test'

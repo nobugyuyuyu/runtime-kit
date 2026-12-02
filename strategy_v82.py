@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone V8.6 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.7 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.5 (Top-15 rankings, zero-adverse-funding filter, WS 1s stops)
-by restricting pre-profit structure partial closes to LONG only. Live V8.5
-ledgers showed SHORT partial-then-stop paths locking losses; exact scans.jsonl
-replay + multi-day stress favored disabling SHORT partials while keeping LONG.
+Evolved from V8.6 (LONG-only structure partials) with optional trend pyramiding:
+add only after protective stop has locked costs and the trade is favorably in
+profit, on same-side TREND_PULLBACK continuations; no averaging into losers;
+add count unlimited but each add is sized from remaining risk/margin budgets.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -35,9 +35,9 @@ import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V8.6-candidate"
-SCHEMA = "bian-python-v86-1"
-EXIT_VARIANT = "v86_review"
+VERSION = "V8.7-candidate"
+SCHEMA = "bian-python-v87-1"
+EXIT_VARIANT = "v87_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
@@ -50,6 +50,8 @@ RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              trailAtr=2.5, trailActivateR=1.0, breakoutBars=12,
              align24h=True, require1hTrend=True, exit15mSlow=True,
              partialOnlyBeforeProfit=True, partialMaxR=-0.3, partialSides="LONG",
+             pyramidEnabled=True, pyramidRequireStopMoved=True, pyramidMinR=1.0,
+             pyramidEntryTypes=["TREND_PULLBACK"],
              stopTriggerPrice="MARK", fastStopCheckSec=10,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
              gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
@@ -127,7 +129,7 @@ def partial_allowed_for(side):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v86-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v87-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -310,6 +312,81 @@ def size_order(state, q, setup, quotes, timestamp):
     return dict(entry=entry, stop=stop, distance=distance, qty=qty, leverage=leverage,
                 fee=qty * entry * FEE, margin=qty * entry / leverage,
                 plannedRisk=capital * RULES["tradeRisk"], estimatedRisk=estimated_risk)
+
+
+def pyramid_ready(p, q):
+    if not RULES.get("pyramidEnabled"):
+        return False
+    st = p.get("structureExit") or {}
+    if RULES.get("pyramidRequireStopMoved") and not st.get("stopMoved"):
+        return False
+    d = direction(p["side"])
+    trigger = stop_trigger_price(p, q)
+    favorable = d * (trigger - p["entry"])
+    if favorable <= 0:
+        return False
+    return favorable >= RULES.get("pyramidMinR", 1.0) * p["initialDistance"]
+
+
+def size_pyramid_order(state, q, p, quotes, timestamp):
+    """Size an add against the existing protective stop using remaining risk budgets."""
+    t = totals(state, quotes, timestamp)
+    if t["equity"] is None or t["equity"] <= 0 or q["symbol"] not in state["positions"]:
+        return None
+    capital, d = min(state["balance"], t["equity"]), direction(p["side"])
+    i, entry = p["instrument"], fill_at(p["side"], q)
+    stop = p["stop"]
+    distance = d * (entry - stop)
+    if stop <= 0 or distance <= 0:
+        return None
+    leverage = max(1, min(RULES["leverage"], math.floor(0.4 * entry / distance), int(p["leverage"])))
+    unit_risk = distance + entry * (2 * FEE + 2 * SLIP)
+    capital_cost = entry * FEE + max(0, d * (entry - q["mark"]))
+    same = sum(risk_of(pos) for pos in state["positions"].values() if pos["side"] == p["side"])
+    opposite = t["reservedRisk"] - same
+    def cap(fraction, used, unit):
+        return (capital * fraction - used) / (unit + fraction * capital_cost)
+    qty = floor_step(min(cap(RULES["tradeRisk"], 0, unit_risk),
+                         cap(RULES["portfolioRisk"], t["reservedRisk"], unit_risk),
+                         cap(RULES["sameSideRisk"], same, unit_risk),
+                         cap(RULES["sameSideRisk"], opposite, 0),
+                         cap(RULES["tradeMargin"], 0, entry / leverage),
+                         cap(RULES["portfolioMargin"], t["margin"], entry / leverage),
+                         i["maxQty"] - p["qty"]), i["step"])
+    if qty <= 0 or qty < i["minQty"] or qty * entry < i["minNotional"]:
+        return None
+    estimated_risk = qty * unit_risk
+    if RULES["minOrderRisk"] > 0 and estimated_risk < capital * RULES["minOrderRisk"] - 1e-12:
+        return None
+    return dict(entry=entry, stop=stop, distance=distance, qty=qty, leverage=leverage,
+                fee=qty * entry * FEE, margin=qty * entry / leverage,
+                plannedRisk=capital * RULES["tradeRisk"], estimatedRisk=estimated_risk)
+
+
+def pyramid_position(state, q, setup, order, quotes):
+    p = state["positions"][q["symbol"]]
+    d = direction(p["side"])
+    add_qty, add_entry, fee = order["qty"], order["entry"], order["fee"]
+    old_qty = p["qty"]
+    new_qty = round(old_qty + add_qty, 12)
+    new_entry = (p["entry"] * old_qty + add_entry * add_qty) / new_qty
+    stop = p["stop"]
+    # When the protective stop already locks profit (stop beyond avg entry), keep the
+    # prior R-distance used by trailing/partial math; otherwise resync to the live stop.
+    new_distance = d * (new_entry - stop)
+    keep_distance = p["initialDistance"] if new_distance <= 0 else new_distance
+    state["balance"] -= fee
+    p["tradeNet"] -= fee
+    p.update(entry=new_entry, qty=new_qty, originalQty=p.get("originalQty", old_qty) + add_qty,
+             initialDistance=keep_distance, leverage=min(int(p["leverage"]), int(order["leverage"])))
+    p["pyramidCount"] = int(p.get("pyramidCount") or 0) + 1
+    state["markets"][q["symbol"]]["lastEntryCandle"] = setup["triggerCloseTime"]
+    record(state, q, "PYRAMID", quotes, side=p["side"], entryType=setup["entryType"], price=add_entry,
+           qty=add_qty, leverage=p["leverage"], stop=stop, fee=fee, margin=order["margin"],
+           plannedRisk=order["plannedRisk"], estimatedRiskIncludingCosts=order["estimatedRisk"],
+           triggerCloseTime=setup["triggerCloseTime"], positionQty=new_qty, avgEntry=new_entry,
+           pyramidCount=p["pyramidCount"], reason="TREND_CONTINUATION_PULLBACK_ADD")
+    return True
 
 
 def ingest_bars(store, q):
@@ -711,6 +788,50 @@ def scan(state, collector, clock=now_ms, stopped=lambda: False):
                     open_position(state, q, setup, order, quotes)
             except Exception as exc:
                 fail(candidate["symbol"], exc)
+    if (RULES.get("pyramidEnabled") and universe and not failed_held and not scan_gap and not closed
+            and not stopped()):
+        allowed_types = tuple(RULES.get("pyramidEntryTypes") or ())
+        for symbol in list(state["positions"]):
+            if stopped() or clock() > deadline:
+                break
+            p = state["positions"].get(symbol)
+            q = quotes.get(symbol)
+            if not p or not q:
+                continue
+            try:
+                change = 1.0 if p["side"] == "LONG" else -1.0
+                setup = signal_for(state, q, clock(), change)
+                if (not setup.get("side") or setup["side"] != p["side"]
+                        or setup.get("entryType") not in allowed_types or not pyramid_ready(p, q)):
+                    continue
+                if state["markets"][symbol].get("lastEntryCandle") == setup.get("triggerCloseTime"):
+                    continue
+                if (state["daily"] and state["daily"]["halted"]) or state["pendingDailyLiquidation"]:
+                    continue
+                if clock() < state["cooldownUntil"]:
+                    continue
+                q = collect_one(symbol)
+                if stopped() or clock() > deadline:
+                    break
+                quotes[symbol] = q
+                daily_guard(state, quotes, clock())
+                setup = signal_for(state, q, clock(), change)
+                if (not setup.get("side") or setup["side"] != p["side"]
+                        or setup.get("entryType") not in allowed_types or not pyramid_ready(p, q)):
+                    continue
+                if state["markets"][symbol].get("lastEntryCandle") == setup.get("triggerCloseTime"):
+                    continue
+                order = size_pyramid_order(state, q, p, quotes, clock())
+                if order is None:
+                    continue
+                projected = (totals(state, quotes, clock())["equity"] - order["fee"]
+                             + direction(p["side"]) * (q["mark"] - order["entry"]) * order["qty"])
+                if state["daily"] and projected <= state["daily"]["startEquity"] * (1 - RULES["dailyLoss"]):
+                    continue
+                if not stopped():
+                    pyramid_position(state, q, setup, order, quotes)
+            except Exception as exc:
+                fail(symbol, exc)
     timestamp = clock()
     for symbol, q in quotes.items():
         if symbol not in failed_held and not stopped():
@@ -1391,7 +1512,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.6 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.7 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")

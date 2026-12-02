@@ -1012,7 +1012,7 @@ class StrategyV86Tests(unittest.TestCase):
         self.assertFalse(v.partial_allowed_for("SHORT"))
 
     def test_short_structure_partial_suppressed_while_long_still_partials(self):
-        # SHORT at -0.35R with broken pivot: V8.6 must NOT partial.
+        # SHORT at -0.35R with broken pivot: must NOT partial (carried into V8.7).
         s_s, p_s, q_s = fixture("SHORT")
         p_s["structureExit"]["level"] = dict(price=101, pivotCloseTime=0)
         q_s["time"] += v.BAR
@@ -1031,6 +1031,48 @@ class StrategyV86Tests(unittest.TestCase):
         self.assertEqual(p_l["qty"], 5)
         self.assertTrue(p_l["structureExit"]["partialTaken"])
         self.assertEqual(s_l["events"][-1]["type"], "PARTIAL_CLOSE")
+
+
+class StrategyV87Tests(unittest.TestCase):
+    def test_v87_rejects_legacy_v86_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v86-1", portfolioVersion="V8.6-candidate", exitVariant="v86_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_pyramid_ready_requires_stop_moved_and_min_r(self):
+        s, p, q = fixture("LONG")
+        q.update(bid=110, ask=110.01, mark=110)
+        self.assertFalse(v.pyramid_ready(p, q))  # stop not moved yet
+        p["structureExit"]["stopMoved"] = True
+        self.assertTrue(v.pyramid_ready(p, q))  # +1R on mark vs entry 100 / dist 10
+        q.update(bid=104, ask=104.01, mark=104)
+        self.assertFalse(v.pyramid_ready(p, q))  # only +0.4R
+
+    def test_pyramid_rejects_losing_add_and_averages_winner(self):
+        s, p, q = fixture("LONG")
+        # Keep residual same-side budget so an add can still size under 6%.
+        p["qty"] = p["originalQty"] = 1
+        p["structureExit"]["stopMoved"] = True
+        p["stop"] = 107.5
+        p["initialDistance"] = 7.5
+        # Losing mark relative to entry: not ready.
+        q.update(bid=99, ask=99.01, mark=99)
+        self.assertFalse(v.pyramid_ready(p, q))
+        # Winning add against protective stop (+1R on dist 7.5 needs mark>=107.5).
+        q.update(bid=110, ask=110.01, mark=110)
+        self.assertTrue(v.pyramid_ready(p, q))
+        order = v.size_pyramid_order(s, q, p, {q["symbol"]: q}, NOW)
+        self.assertIsNotNone(order)
+        self.assertGreater(order["qty"], 0)
+        setup = dict(side="LONG", entryType="TREND_PULLBACK", triggerCloseTime=q["candle"]["closeTime"] + v.BAR)
+        before = p["qty"]
+        old_entry = p["entry"]
+        self.assertTrue(v.pyramid_position(s, q, setup, order, {q["symbol"]: q}))
+        self.assertGreater(p["qty"], before)
+        self.assertEqual(p["pyramidCount"], 1)
+        self.assertEqual(s["events"][-1]["type"], "PYRAMID")
+        self.assertAlmostEqual(p["entry"], (old_entry * before + order["entry"] * order["qty"]) / p["qty"])
 
 
 if __name__ == "__main__":
