@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone V8.5 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.6 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.4 with Top-15 gainer/loser rankings, zero-adverse-funding entry
-filter (only trade with favorable/neutral funding), and public read-only WebSocket
-sub-second/1s mark-price stop monitoring backed by 10s REST fallback checks.
+Evolved from V8.5 (Top-15 rankings, zero-adverse-funding filter, WS 1s stops)
+by restricting pre-profit structure partial closes to LONG only. Live V8.5
+ledgers showed SHORT partial-then-stop paths locking losses; exact scans.jsonl
+replay + multi-day stress favored disabling SHORT partials while keeping LONG.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -34,9 +35,9 @@ import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V8.5-candidate"
-SCHEMA = "bian-python-v85-1"
-EXIT_VARIANT = "v85_review"
+VERSION = "V8.6-candidate"
+SCHEMA = "bian-python-v86-1"
+EXIT_VARIANT = "v86_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
@@ -48,7 +49,7 @@ RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
              trailAtr=2.5, trailActivateR=1.0, breakoutBars=12,
              align24h=True, require1hTrend=True, exit15mSlow=True,
-             partialOnlyBeforeProfit=True, partialMaxR=-0.3,
+             partialOnlyBeforeProfit=True, partialMaxR=-0.3, partialSides="LONG",
              stopTriggerPrice="MARK", fastStopCheckSec=10,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
              gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
@@ -116,8 +117,17 @@ def margin_of(position):
     return position["entry"] * position["qty"] / position["leverage"]
 
 
+def partial_allowed_for(side):
+    mode = RULES.get("partialSides", "BOTH")
+    if mode == "NONE":
+        return False
+    if mode in ("LONG", "SHORT"):
+        return side == mode
+    return True
+
+
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v85-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v86-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -391,7 +401,8 @@ def decide_exit(p, q):
                   and expected_net_at_stop(p, proposed) > 0 else None)
     reason = None
     current_r = d * (q["candle"]["close"] - p["entry"]) / p["initialDistance"]
-    allow_partial = (not st["partialTaken"]
+    allow_partial = (partial_allowed_for(p["side"])
+                     and not st["partialTaken"]
                      and not (RULES["partialOnlyBeforeProfit"] and st.get("stopMoved"))
                      and current_r <= RULES["partialMaxR"])
     if allow_partial and q["candle"]["closeTime"] > p["triggerCloseTime"]:
@@ -496,7 +507,9 @@ def manage_position(state, q, quotes):
         p["structureExit"]["stopMoved"] = True
         record(state, q, "STOP_ADJUSTED", quotes, side=p["side"], previousStop=previous, stop=stop,
                qty=p["qty"], entry=p["entry"], leverage=p["leverage"], reason="OBSERVED_EXTREME_MINUS_2_5ATR_COST_COVERED")
-    allow_partial = not p["structureExit"]["partialTaken"] and not (RULES["partialOnlyBeforeProfit"] and p["structureExit"].get("stopMoved"))
+    allow_partial = (partial_allowed_for(p["side"])
+                     and not p["structureExit"]["partialTaken"]
+                     and not (RULES["partialOnlyBeforeProfit"] and p["structureExit"].get("stopMoved")))
     if action["reason"] and allow_partial:
         if close_position(state, q, quotes, action["reason"], 0.5):
             p["structureExit"]["partialTaken"] = True
@@ -1378,7 +1391,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.5 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.6 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")

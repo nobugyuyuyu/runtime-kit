@@ -16,7 +16,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=FEISHU_CONFIG=/etc/runtime-kit/feishu.json
-ExecStart=/usr/bin/python3 -u /opt/runtime-kit/strategy_v82.py run --data-dir /var/lib/runtime-kit/account-v85
+ExecStart=/usr/bin/python3 -u /opt/runtime-kit/strategy_v82.py run --data-dir /var/lib/runtime-kit/account-v86
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=78

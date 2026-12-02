@@ -15,9 +15,9 @@ sudo systemctl enable --now runtime-kit.service
 
 The installer only installs and initializes missing data. Starting is a separate
 explicit command. The `runtime-kit` account has no login shell; code is root-owned
-in `/opt/runtime-kit`, V8.5 account data is in `/var/lib/runtime-kit/account-v85`
+in `/opt/runtime-kit`, V8.6 account data is in `/var/lib/runtime-kit/account-v86`
 (mode 0700). Any pre-existing V8.2/V8.3/V8.4 ledger is left untouched and is
-refused by V8.5 rule validation rather than converted.
+refused by V8.6 rule validation rather than converted.
 Do not give it credentials or access to another application's files. Avoid
 reusing an existing privileged user named `runtime-kit`.
 
@@ -26,8 +26,8 @@ reusing an existing privileged user named `runtime-kit`.
 ```sh
 sudo systemctl status runtime-kit.service
 sudo journalctl --namespace=runtime-kit -u runtime-kit.service -n 80 --no-pager
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py status --data-dir /var/lib/runtime-kit/account-v85
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py events --data-dir /var/lib/runtime-kit/account-v85
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py status --data-dir /var/lib/runtime-kit/account-v86
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py events --data-dir /var/lib/runtime-kit/account-v86
 sudo systemctl stop runtime-kit.service
 ```
 
@@ -79,7 +79,7 @@ monitoring for unattended operation.
 
 ```sh
 sudo systemctl stop runtime-kit.service
-# Back up /var/lib/runtime-kit/account-v85 (and any legacy ledger), including event-history/.
+# Back up /var/lib/runtime-kit/account-v86 (and any legacy ledger), including event-history/.
 git pull --ff-only
 sudo sh deploy/setup.sh
 sudo systemctl start runtime-kit.service
@@ -125,7 +125,7 @@ readable by the service. Symlinked config directories/files are refused.
 Send one explicit test message without starting trading or changing the account:
 
 ```sh
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py notify-test --data-dir /var/lib/runtime-kit/account-v85 --feishu-config /etc/runtime-kit/feishu.json
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py notify-test --data-dir /var/lib/runtime-kit/account-v86 --feishu-config /etc/runtime-kit/feishu.json
 ```
 
 Then restart the service to load the configuration:

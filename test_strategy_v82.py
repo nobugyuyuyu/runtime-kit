@@ -280,18 +280,26 @@ class StrategyTests(unittest.TestCase):
         self.assertAlmostEqual(s["events"][-1]["price"], 109 * .9997)
 
     def test_structure_half_once_and_dust_not_consumed(self):
-        for side in ("LONG", "SHORT"):
-            s, p, q = fixture(side)
-            d = v.direction(side)
-            p["structureExit"]["level"] = dict(price=100 - 2 * d, pivotCloseTime=0)
-            q["time"] += v.BAR
-            # Drawdown of -0.4R (initialDistance=10, close at 96 / 104) meets <= -0.3R gate.
-            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 4 * d)
-            apply(s, q)
-            apply(s, q)
-            self.assertEqual(p["qty"], 5)
-            self.assertTrue(p["structureExit"]["partialTaken"])
-            self.assertEqual(len(s["events"]), 1)
+        # LONG still halves once on structure weakness at <= -0.3R.
+        s, p, q = fixture("LONG")
+        d = v.direction("LONG")
+        p["structureExit"]["level"] = dict(price=100 - 2 * d, pivotCloseTime=0)
+        q["time"] += v.BAR
+        q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 4 * d)
+        apply(s, q)
+        apply(s, q)
+        self.assertEqual(p["qty"], 5)
+        self.assertTrue(p["structureExit"]["partialTaken"])
+        self.assertEqual(len(s["events"]), 1)
+        # SHORT structure partials are disabled in V8.6.
+        s2, p2, q2 = fixture("SHORT")
+        d2 = v.direction("SHORT")
+        p2["structureExit"]["level"] = dict(price=100 - 2 * d2, pivotCloseTime=0)
+        q2["time"] += v.BAR
+        q2["candle"] = bar(q2["candle"]["closeTime"] + v.BAR, 100 - 4 * d2)
+        apply(s2, q2)
+        self.assertEqual(p2["qty"], 10)
+        self.assertFalse(p2["structureExit"]["partialTaken"])
         s, p, q = fixture()
         p["qty"], p["instrument"]["step"], p["instrument"]["minQty"] = 1, 1, 1
         self.assertFalse(v.close_position(s, q, {q["symbol"]: q}, "TEST", .5))
@@ -311,11 +319,15 @@ class StrategyTests(unittest.TestCase):
         return s, p, q
 
     def test_low_efficiency_requires_all_conditions(self):
-        for side in ("LONG", "SHORT"):
-            s, p, q = self.stalled(side)
-            apply(s, q)
-            self.assertEqual(p["qty"], 5)
-            self.assertEqual(s["events"][-1]["reason"], "BREAKOUT_STALLED_BACK_INSIDE_WITH_FADING_VOLUME")
+        # V8.6: stalled-breakout partial remains LONG-only.
+        s, p, q = self.stalled("LONG")
+        apply(s, q)
+        self.assertEqual(p["qty"], 5)
+        self.assertEqual(s["events"][-1]["reason"], "BREAKOUT_STALLED_BACK_INSIDE_WITH_FADING_VOLUME")
+        s_s, p_s, q_s = self.stalled("SHORT")
+        apply(s_s, q_s)
+        self.assertEqual(p_s["qty"], 10)
+        self.assertFalse(p_s["structureExit"]["partialTaken"])
         for modify in (
             lambda p, q: p.update(entryType="TREND_PULLBACK"),
             lambda p, q: p.update(openedAt=q["time"] - 600000),
@@ -849,22 +861,22 @@ class StrategyV84Tests(unittest.TestCase):
             self.assertAlmostEqual(s["events"][-1]["price"], expected_fill)
 
     def test_partial_close_requires_drawdown_at_or_below_minus_0_3r(self):
-        for side in ("LONG", "SHORT"):
-            s, p, q = fixture(side)
-            d = v.direction(side)
-            p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
-            q["time"] += v.BAR
-            # Close at -0.2R (initialDistance=10 -> 98 / 102): breaks pivot, but drawdown shallower than -0.3R -> NO partial.
-            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
-            apply(s, q)
-            self.assertEqual(p["qty"], 10)
-            self.assertFalse(p["structureExit"]["partialTaken"])
-            # Close at -0.35R (96.5 / 103.5): now <= -0.3R -> triggers 50% partial close.
-            q["time"] += v.BAR
-            q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 3.5 * d)
-            apply(s, q)
-            self.assertEqual(p["qty"], 5)
-            self.assertTrue(p["structureExit"]["partialTaken"])
+        # V8.6: structure partials are LONG-only; keep the -0.3R gate on the allowed side.
+        s, p, q = fixture("LONG")
+        d = v.direction("LONG")
+        p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
+        q["time"] += v.BAR
+        # Close at -0.2R (initialDistance=10 -> 98): breaks pivot, but drawdown shallower than -0.3R -> NO partial.
+        q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
+        apply(s, q)
+        self.assertEqual(p["qty"], 10)
+        self.assertFalse(p["structureExit"]["partialTaken"])
+        # Close at -0.35R (96.5): now <= -0.3R -> triggers 50% partial close.
+        q["time"] += v.BAR
+        q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 3.5 * d)
+        apply(s, q)
+        self.assertEqual(p["qty"], 5)
+        self.assertTrue(p["structureExit"]["partialTaken"])
 
     def test_winning_close_sets_per_symbol_cooldown_and_resets_loss_streak(self):
         s, p, q = fixture("LONG")
@@ -985,6 +997,40 @@ class StrategyV85Tests(unittest.TestCase):
         self.assertIsNotNone(res2)
         self.assertEqual(c2.calls, [q2["symbol"]])
         self.assertAlmostEqual(res2["events"][0]["price"], 89.4 * (1 - v.SLIP))
+
+
+class StrategyV86Tests(unittest.TestCase):
+    def test_v86_rejects_legacy_v85_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v85-1", portfolioVersion="V8.5-candidate", exitVariant="v85_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_rules_default_partial_sides_long_only(self):
+        self.assertEqual(v.RULES["partialSides"], "LONG")
+        self.assertTrue(v.partial_allowed_for("LONG"))
+        self.assertFalse(v.partial_allowed_for("SHORT"))
+
+    def test_short_structure_partial_suppressed_while_long_still_partials(self):
+        # SHORT at -0.35R with broken pivot: V8.6 must NOT partial.
+        s_s, p_s, q_s = fixture("SHORT")
+        p_s["structureExit"]["level"] = dict(price=101, pivotCloseTime=0)
+        q_s["time"] += v.BAR
+        q_s["candle"] = bar(q_s["candle"]["closeTime"] + v.BAR, 103.5)
+        apply(s_s, q_s)
+        self.assertEqual(p_s["qty"], 10)
+        self.assertFalse(p_s["structureExit"]["partialTaken"])
+        self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s_s["events"]))
+
+        # LONG at -0.35R with broken pivot: still takes 50% partial.
+        s_l, p_l, q_l = fixture("LONG")
+        p_l["structureExit"]["level"] = dict(price=99, pivotCloseTime=0)
+        q_l["time"] += v.BAR
+        q_l["candle"] = bar(q_l["candle"]["closeTime"] + v.BAR, 96.5)
+        apply(s_l, q_l)
+        self.assertEqual(p_l["qty"], 5)
+        self.assertTrue(p_l["structureExit"]["partialTaken"])
+        self.assertEqual(s_l["events"][-1]["type"], "PARTIAL_CLOSE")
 
 
 if __name__ == "__main__":
