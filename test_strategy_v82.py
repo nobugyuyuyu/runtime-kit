@@ -255,11 +255,11 @@ class StrategyTests(unittest.TestCase):
             apply(s, q)
             self.assertEqual(p["stop"], 90 if side == "LONG" else 110)
             self.assertFalse(p["structureExit"]["stopMoved"])
-            # Reach >= 1R (favorable move of 10): trailing activates at best -/+ 2.5*ATR (2.5).
+            # Reach >= 1R (favorable move of 10): trailing activates at best -/+ 3.5*ATR.
             q.update(bid=110 if side == "LONG" else 89.99, ask=110.01 if side == "LONG" else 90,
                      mark=110 if side == "LONG" else 90)
             apply(s, q)
-            self.assertEqual(p["stop"], 107.5 if side == "LONG" else 92.5)
+            self.assertEqual(p["stop"], 106.5 if side == "LONG" else 93.5)
             self.assertTrue(p["structureExit"]["stopMoved"])
             self.assertGreater(v.expected_net_at_stop(p, p["stop"]), 0)
             old = p["stop"]
@@ -274,13 +274,14 @@ class StrategyTests(unittest.TestCase):
     def test_crossed_new_protection_uses_current_fill_not_stop(self):
         s, p, q = fixture()
         p["structureExit"]["bestExecutable"] = 112
-        q.update(bid=109, ask=109.01, mark=109)
+        # New trail is 3.5 ATR: proposed stop 112-3.5=108.5; mark 108 crosses it immediately.
+        q.update(bid=108, ask=108.01, mark=108)
         apply(s, q)
         self.assertEqual(s["events"][-1]["reason"], "OBSERVED_DYNAMIC_PROTECTION_BREACH")
-        self.assertAlmostEqual(s["events"][-1]["price"], 109 * .9997)
+        self.assertAlmostEqual(s["events"][-1]["price"], 108 * .9997)
 
     def test_structure_half_once_and_dust_not_consumed(self):
-        # LONG still halves once on structure weakness at <= -0.3R.
+        # V8.8: structure partials disabled for both sides (hold winners / avoid chop cuts).
         s, p, q = fixture("LONG")
         d = v.direction("LONG")
         p["structureExit"]["level"] = dict(price=100 - 2 * d, pivotCloseTime=0)
@@ -288,10 +289,9 @@ class StrategyTests(unittest.TestCase):
         q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 4 * d)
         apply(s, q)
         apply(s, q)
-        self.assertEqual(p["qty"], 5)
-        self.assertTrue(p["structureExit"]["partialTaken"])
-        self.assertEqual(len(s["events"]), 1)
-        # SHORT structure partials are disabled in V8.6.
+        self.assertEqual(p["qty"], 10)
+        self.assertFalse(p["structureExit"]["partialTaken"])
+        self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s["events"]))
         s2, p2, q2 = fixture("SHORT")
         d2 = v.direction("SHORT")
         p2["structureExit"]["level"] = dict(price=100 - 2 * d2, pivotCloseTime=0)
@@ -319,11 +319,11 @@ class StrategyTests(unittest.TestCase):
         return s, p, q
 
     def test_low_efficiency_requires_all_conditions(self):
-        # V8.6: stalled-breakout partial remains LONG-only.
+        # V8.8: stalled-breakout no longer triggers a structure partial.
         s, p, q = self.stalled("LONG")
         apply(s, q)
-        self.assertEqual(p["qty"], 5)
-        self.assertEqual(s["events"][-1]["reason"], "BREAKOUT_STALLED_BACK_INSIDE_WITH_FADING_VOLUME")
+        self.assertEqual(p["qty"], 10)
+        self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s["events"]))
         s_s, p_s, q_s = self.stalled("SHORT")
         apply(s_s, q_s)
         self.assertEqual(p_s["qty"], 10)
@@ -582,10 +582,12 @@ class CollectorTests(unittest.TestCase):
 
     def test_rank_only_eligible_fresh_top_fifteen_each_side(self):
         contracts, tickers = [], []
-        for n in range(40):
+        for n in range(80):
             symbol = "TEST%dUSDT" % n
             contracts.append(contract(symbol))
-            tickers.append(dict(symbol=symbol, priceChangePercent=str(n - 20), lastPrice="100", quoteVolume="10000000", closeTime=NOW))
+            # Distinct volumes so volume-overlay membership is deterministic.
+            tickers.append(dict(symbol=symbol, priceChangePercent=str(n - 40), lastPrice="100",
+                                quoteVolume=str(10000000 + n), closeTime=NOW))
         contracts[-1]["underlyingType"] = "INDEX"
         tickers[0]["closeTime"] = NOW - 120001
         def fetch(endpoint, params):
@@ -593,9 +595,12 @@ class CollectorTests(unittest.TestCase):
         c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
         try:
             u = c.universe()
-            self.assertEqual(len(u["members"]), 30)
-            self.assertEqual(u["members"][0]["symbol"], "TEST38USDT")
-            self.assertEqual(u["members"][15]["symbol"], "TEST1USDT")
+            # Top-25 gainers + Top-25 losers; volume overlay may add more with |chg|>=3.
+            self.assertGreaterEqual(len(u["members"]), 50)
+            self.assertEqual(u["members"][0]["symbol"], "TEST78USDT")
+            self.assertEqual(u["members"][25]["symbol"], "TEST1USDT")
+            symbols = [m["symbol"] for m in u["members"]]
+            self.assertEqual(len(symbols), len(set(symbols)))
         finally:
             c.close()
 
@@ -759,13 +764,13 @@ class StrategyV83Tests(unittest.TestCase):
             self.assertIsNone(res_24h["side"])
             self.assertIn("24H_CHANGE_NOT_ALIGNED", res_24h["reasons"][side]["breakout"])
 
-    def test_breakout_lookback_uses_12_closed_5m_bars(self):
+    def test_breakout_lookback_uses_8_closed_5m_bars(self):
         def fetch(endpoint, params):
             raw = CollectorTests().fetcher(endpoint, params)
             if endpoint == "klines" and params["interval"] == "5m":
-                # Bar index -11 (10 bars before last closed bar) is outside old 6-bar lookback, inside 12-bar lookback.
-                raw[-11][2] = "108.5"
-                raw[-11][3] = "92.5"
+                # Furthest bar inside 8-bar lookback (five[-9:-1]); outside the old 6-bar window.
+                raw[-9][2] = "108.5"
+                raw[-9][3] = "92.5"
             return raw
         c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
         try:
@@ -861,22 +866,20 @@ class StrategyV84Tests(unittest.TestCase):
             self.assertAlmostEqual(s["events"][-1]["price"], expected_fill)
 
     def test_partial_close_requires_drawdown_at_or_below_minus_0_3r(self):
-        # V8.6: structure partials are LONG-only; keep the -0.3R gate on the allowed side.
+        # V8.8: structure partials disabled; deep drawdown still does not half-exit.
         s, p, q = fixture("LONG")
         d = v.direction("LONG")
         p["structureExit"]["level"] = dict(price=100 - d, pivotCloseTime=0)
         q["time"] += v.BAR
-        # Close at -0.2R (initialDistance=10 -> 98): breaks pivot, but drawdown shallower than -0.3R -> NO partial.
         q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 2 * d)
         apply(s, q)
         self.assertEqual(p["qty"], 10)
         self.assertFalse(p["structureExit"]["partialTaken"])
-        # Close at -0.35R (96.5): now <= -0.3R -> triggers 50% partial close.
         q["time"] += v.BAR
         q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 100 - 3.5 * d)
         apply(s, q)
-        self.assertEqual(p["qty"], 5)
-        self.assertTrue(p["structureExit"]["partialTaken"])
+        self.assertEqual(p["qty"], 10)
+        self.assertFalse(p["structureExit"]["partialTaken"])
 
     def test_winning_close_sets_per_symbol_cooldown_and_resets_loss_streak(self):
         s, p, q = fixture("LONG")
@@ -1006,13 +1009,12 @@ class StrategyV86Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing conversion"):
             v.validate_state(legacy)
 
-    def test_rules_default_partial_sides_long_only(self):
-        self.assertEqual(v.RULES["partialSides"], "LONG")
-        self.assertTrue(v.partial_allowed_for("LONG"))
+    def test_rules_default_partial_sides_disabled(self):
+        self.assertEqual(v.RULES["partialSides"], "NONE")
+        self.assertFalse(v.partial_allowed_for("LONG"))
         self.assertFalse(v.partial_allowed_for("SHORT"))
 
-    def test_short_structure_partial_suppressed_while_long_still_partials(self):
-        # SHORT at -0.35R with broken pivot: must NOT partial (carried into V8.7).
+    def test_structure_partials_disabled_both_sides(self):
         s_s, p_s, q_s = fixture("SHORT")
         p_s["structureExit"]["level"] = dict(price=101, pivotCloseTime=0)
         q_s["time"] += v.BAR
@@ -1020,17 +1022,15 @@ class StrategyV86Tests(unittest.TestCase):
         apply(s_s, q_s)
         self.assertEqual(p_s["qty"], 10)
         self.assertFalse(p_s["structureExit"]["partialTaken"])
-        self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s_s["events"]))
 
-        # LONG at -0.35R with broken pivot: still takes 50% partial.
         s_l, p_l, q_l = fixture("LONG")
         p_l["structureExit"]["level"] = dict(price=99, pivotCloseTime=0)
         q_l["time"] += v.BAR
         q_l["candle"] = bar(q_l["candle"]["closeTime"] + v.BAR, 96.5)
         apply(s_l, q_l)
-        self.assertEqual(p_l["qty"], 5)
-        self.assertTrue(p_l["structureExit"]["partialTaken"])
-        self.assertEqual(s_l["events"][-1]["type"], "PARTIAL_CLOSE")
+        self.assertEqual(p_l["qty"], 10)
+        self.assertFalse(p_l["structureExit"]["partialTaken"])
+        self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s_l["events"]))
 
 
 class StrategyV87Tests(unittest.TestCase):
@@ -1046,6 +1046,8 @@ class StrategyV87Tests(unittest.TestCase):
         self.assertFalse(v.pyramid_ready(p, q))  # stop not moved yet
         p["structureExit"]["stopMoved"] = True
         self.assertTrue(v.pyramid_ready(p, q))  # +1R on mark vs entry 100 / dist 10
+        q.update(bid=108, ask=108.01, mark=108)
+        self.assertTrue(v.pyramid_ready(p, q))  # +0.8R meets V8.8 pyramidMinR
         q.update(bid=104, ask=104.01, mark=104)
         self.assertFalse(v.pyramid_ready(p, q))  # only +0.4R
 
@@ -1059,7 +1061,7 @@ class StrategyV87Tests(unittest.TestCase):
         # Losing mark relative to entry: not ready.
         q.update(bid=99, ask=99.01, mark=99)
         self.assertFalse(v.pyramid_ready(p, q))
-        # Winning add against protective stop (+1R on dist 7.5 needs mark>=107.5).
+        # Winning add against protective stop (+0.8R on dist 7.5 needs mark>=106).
         q.update(bid=110, ask=110.01, mark=110)
         self.assertTrue(v.pyramid_ready(p, q))
         order = v.size_pyramid_order(s, q, p, {q["symbol"]: q}, NOW)
@@ -1073,6 +1075,37 @@ class StrategyV87Tests(unittest.TestCase):
         self.assertEqual(p["pyramidCount"], 1)
         self.assertEqual(s["events"][-1]["type"], "PYRAMID")
         self.assertAlmostEqual(p["entry"], (old_entry * before + order["entry"] * order["qty"]) / p["qty"])
+
+
+class StrategyV88Tests(unittest.TestCase):
+    def test_v88_rejects_legacy_v87_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v87-1", portfolioVersion="V8.7-candidate", exitVariant="v87_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_15m_exit_grace_holds_while_still_half_r_in_profit(self):
+        s, p, q = fixture("LONG")
+        # Still +0.6R on the 5m close, but 15m trend already lost -> hold.
+        q.update(close15=99, ema15fast=100, ema15slow=100,
+                 bid=106, ask=106.01, mark=106,
+                 candle=bar(q["candle"]["closeTime"], 106, 105))
+        apply(s, q)
+        self.assertIn(p["symbol"], s["positions"])
+        # Drop under grace (+0.4R) with 15m lost -> exit.
+        q.update(candle=bar(q["candle"]["closeTime"] + v.BAR, 104, 105),
+                 bid=104, ask=104.01, mark=104, time=q["time"] + v.BAR)
+        apply(s, q)
+        self.assertNotIn(p["symbol"], s["positions"])
+        self.assertEqual(s["events"][-1]["reason"], "CONFIRMED_15M_TREND_LOST")
+
+    def test_strong_trail_widens_after_two_r(self):
+        s, p, q = fixture("LONG")
+        # +2R activates strong 5.0 ATR trail: 120 - 5 = 115.
+        q.update(bid=120, ask=120.01, mark=120)
+        apply(s, q)
+        self.assertEqual(p["stop"], 115)
+        self.assertTrue(p["structureExit"]["stopMoved"])
 
 
 if __name__ == "__main__":

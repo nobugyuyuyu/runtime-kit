@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone V8.7 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.8 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.6 (LONG-only structure partials) with optional trend pyramiding:
-add only after protective stop has locked costs and the trade is favorably in
-profit, on same-side TREND_PULLBACK continuations; no averaging into losers;
-add count unlimited but each add is sized from remaining risk/margin budgets.
+Evolved from V8.7 to catch expanding trends earlier and hold winners longer:
+broader ranking (Top-25 + active volume overlay), shorter breakout lookback,
+no structure partials, wider profit trails (and stronger after +2R), and a
++0.5R grace against 15m-chop exits. Pyramiding on locked winners is unchanged.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -35,22 +35,24 @@ import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V8.7-candidate"
-SCHEMA = "bian-python-v87-1"
-EXIT_VARIANT = "v87_review"
+VERSION = "V8.8-candidate"
+SCHEMA = "bian-python-v88-1"
+EXIT_VARIANT = "v88_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
-             rankSize=15, maxAdverseFundingRate=0.0, wsStopWatch=True,
+             rankSize=25, rankVolumeSize=15, rankVolumeMinAbsChangePct=3.0,
+             maxAdverseFundingRate=0.0, wsStopWatch=True,
              tradeRisk=0.02, minOrderRisk=0.01, portfolioRisk=0.08, sameSideRisk=0.06,
              tradeMargin=0.10, portfolioMargin=0.40, leverage=15,
              dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
-             trailAtr=2.5, trailActivateR=1.0, breakoutBars=12,
-             align24h=True, require1hTrend=True, exit15mSlow=True,
-             partialOnlyBeforeProfit=True, partialMaxR=-0.3, partialSides="LONG",
-             pyramidEnabled=True, pyramidRequireStopMoved=True, pyramidMinR=1.0,
+             trailAtr=3.5, trailActivateR=1.0, trailAtrStrong=5.0, trailStrongR=2.0,
+             breakoutBars=8,
+             align24h=True, require1hTrend=True, exit15mSlow=True, exit15mGraceR=0.5,
+             partialOnlyBeforeProfit=True, partialMaxR=-0.3, partialSides="NONE",
+             pyramidEnabled=True, pyramidRequireStopMoved=True, pyramidMinR=0.8,
              pyramidEntryTypes=["TREND_PULLBACK"],
              stopTriggerPrice="MARK", fastStopCheckSec=10,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
@@ -129,7 +131,7 @@ def partial_allowed_for(side):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v87-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v88-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -473,7 +475,10 @@ def decide_exit(p, q):
         raise ValueError("Missing closed-bar volatility")
     favorable = d * (st["bestExecutable"] - p["entry"])
     activated = favorable >= RULES["trailActivateR"] * p["initialDistance"]
-    proposed = round_stop(st["bestExecutable"] - d * RULES["trailAtr"] * q["atr"], p["side"], p["instrument"]["tick"])
+    trail_atr = RULES["trailAtr"]
+    if favorable >= RULES.get("trailStrongR", 2.0) * p["initialDistance"]:
+        trail_atr = RULES.get("trailAtrStrong", trail_atr)
+    proposed = round_stop(st["bestExecutable"] - d * trail_atr * q["atr"], p["side"], p["instrument"]["tick"])
     protection = (proposed if activated and proposed > 0 and d * (proposed - p["stop"]) > 0
                   and expected_net_at_stop(p, proposed) > 0 else None)
     reason = None
@@ -572,7 +577,10 @@ def manage_position(state, q, quotes):
     elif d * (trigger - p["stop"]) <= 0:
         reason = "OBSERVED_STOP_BREACH"
     elif d * (q["close15"] - trend_line) < 0:
-        reason = "CONFIRMED_15M_TREND_LOST"
+        # Hold through 15m chop while the position is still meaningfully in profit.
+        close_r = d * (q["candle"]["close"] - p["entry"]) / p["initialDistance"]
+        if close_r < RULES.get("exit15mGraceR", 0):
+            reason = "CONFIRMED_15M_TREND_LOST"
     if reason:
         return close_position(state, q, quotes, reason)
     action = decide_exit(p, q)
@@ -1093,9 +1101,23 @@ class BinancePublic:
         rank_size = RULES["rankSize"]
         gainers = sorted((r for r in rows if r["changePct"] > 0), key=lambda r: (-r["changePct"], r["symbol"]))[:rank_size]
         losers = sorted((r for r in rows if r["changePct"] < 0), key=lambda r: (r["changePct"], r["symbol"]))[:rank_size]
-        if not gainers and not losers:
+        members = gainers + losers
+        seen = {r["symbol"] for r in members}
+        vol_size = int(RULES.get("rankVolumeSize") or 0)
+        min_abs = float(RULES.get("rankVolumeMinAbsChangePct") or 0)
+        if vol_size > 0:
+            added = 0
+            for row in sorted(rows, key=lambda r: (-r["quoteVolume"], r["symbol"])):
+                if row["symbol"] in seen or abs(row["changePct"]) < min_abs:
+                    continue
+                members.append(row)
+                seen.add(row["symbol"])
+                added += 1
+                if added >= vol_size:
+                    break
+        if not members:
             raise ValueError("No fresh eligible contracts in rankings")
-        return dict(time=timestamp, members=gainers + losers, contracts=contracts)
+        return dict(time=timestamp, members=members, contracts=contracts)
 
     def fast_quote(self, symbol, instrument):
         if not valid_symbol(symbol):
@@ -1512,7 +1534,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.7 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.8 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")

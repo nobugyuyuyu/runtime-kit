@@ -162,7 +162,7 @@ def build_card(event, snapshot, initial_balance, history, positions, closes, pos
     title = "模拟交易 · " + view.clean(event.get("symbol", "账户")) + " · " + view.ACTIONS.get(event.get("type"), "通知测试")
     if pages > 1:
         title += "（%d/%d）" % (page, pages)
-    version = view.clean(event.get("portfolioVersion") or "V8.7").split("-")[0]
+    version = view.clean(event.get("portfolioVersion") or "V8.8").split("-")[0]
     return dict(schema="2.0", config=dict(width_mode="fill", summary=dict(content=title)),
                 header=dict(template="blue", title=dict(tag="plain_text", content=title),
                             subtitle=dict(tag="plain_text", content=view.timestamp(event.get("time")) + " 北京时间 · " + version + " · PAPER_ONLY")),
