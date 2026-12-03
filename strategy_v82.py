@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Standalone V8.8 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V8.9 paper trader. Python 3.9+, standard library, no real orders.
 
-Evolved from V8.7 to catch expanding trends earlier and hold winners longer:
-broader ranking (Top-25 + active volume overlay), shorter breakout lookback,
-no structure partials, wider profit trails (and stronger after +2R), and a
-+0.5R grace against 15m-chop exits. Pyramiding on locked winners is unchanged.
+Evolved from V8.8 with two 10-day backtest-verified mechanical fixes:
+1) maxAdverseFundingRate relaxed from 0.0 to 0.0001 (+0.01% Binance baseline)
+   so healthy LONG trends on neutral funding are no longer blocked;
+2) per-symbol and global loss cooldowns disabled (0ms) so consecutive stops or
+   winning exits do not lock out immediate trend continuations (15% daily halt
+   and 8%/6% risk caps remain unchanged).
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
 
@@ -35,16 +37,16 @@ import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V8.8-candidate"
-SCHEMA = "bian-python-v88-1"
-EXIT_VARIANT = "v88_review"
+VERSION = "V8.9-candidate"
+SCHEMA = "bian-python-v89-1"
+EXIT_VARIANT = "v89_review"
 INITIAL_BALANCE = 400.0
 BAR = 300000
 HOUR_BAR = 12 * BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              rankSize=25, rankVolumeSize=15, rankVolumeMinAbsChangePct=3.0,
-             maxAdverseFundingRate=0.0, wsStopWatch=True,
+             maxAdverseFundingRate=0.0001, wsStopWatch=True,
              tradeRisk=0.02, minOrderRisk=0.01, portfolioRisk=0.08, sameSideRisk=0.06,
              tradeMargin=0.10, portfolioMargin=0.40, leverage=15,
              dailyLoss=0.15, stopAtr=2, stopFraction=0.02,
@@ -57,7 +59,7 @@ RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              stopTriggerPrice="MARK", fastStopCheckSec=10,
              entryMs=180000, entryAtr=0.75, quoteMs=30000,
              gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
-             cooldownMs=1800000, symbolCooldownMs=1800000, symbolCooldownOnAnyClose=True)
+             cooldownMs=0, symbolCooldownMs=0, symbolCooldownOnAnyClose=False)
 BAR_FIELDS = ("openTime", "closeTime", "open", "high", "low", "close", "volume")
 SHANGHAI = dt.timezone(dt.timedelta(hours=8))
 SCAN_LOG_BYTES = 8 * 1024 * 1024
@@ -131,7 +133,7 @@ def partial_allowed_for(side):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v88-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v89-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -551,11 +553,12 @@ def close_position(state, q, quotes, reason, fraction=1):
             state["lossStreak"] += 1
         elif p["tradeNet"] > 0:
             state["lossStreak"] = 0
-        if significant_loss or RULES["symbolCooldownOnAnyClose"]:
+        if (significant_loss or RULES["symbolCooldownOnAnyClose"]) and RULES["symbolCooldownMs"] > 0:
             market = state["markets"].setdefault(q["symbol"], dict(lastValidCheck=None, lastEntryCandle=None))
             market["cooldownUntil"] = max(market.get("cooldownUntil", 0), q["time"] + RULES["symbolCooldownMs"])
         if state["lossStreak"] >= RULES["lossCount"]:
-            state["cooldownUntil"] = max(state["cooldownUntil"], q["time"] + RULES["cooldownMs"])
+            if RULES["cooldownMs"] > 0:
+                state["cooldownUntil"] = max(state["cooldownUntil"], q["time"] + RULES["cooldownMs"])
             state["lossStreak"] = 0
         del state["positions"][q["symbol"]]
     record(state, q, "CLOSE" if complete else "PARTIAL_CLOSE", quotes, side=p["side"], entryType=p["entryType"],
@@ -1534,7 +1537,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V8.8 PAPER_ONLY strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V8.9 PAPER_ONLY strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")

@@ -18,18 +18,18 @@ To run **V8.4, V8.6 and V8.7 side-by-side** (isolated ledgers + pinned older tre
 ```sh
 # Optional hard reset of every account-* ledger under /var/lib/runtime-kit:
 sudo CLEAR_LEDGERS=1 sh deploy/setup-triple.sh
-sudo systemctl start runtime-kit.service        # latest (V8.8) -> account-v88
-sudo systemctl start runtime-kit-v86.service    # V8.6 -> account-v86
-sudo systemctl start runtime-kit-v84.service    # V8.4 -> account-v84
+sudo systemctl start runtime-kit.service        # latest (V8.9) -> account-v89
+sudo systemctl start runtime-kit-v88.service    # V8.8 -> account-v88
 ```
 
-`deploy/setup.sh` installs the latest strategy as V8.8 → `account-v88`.
-`deploy/setup-dual.sh` / `setup-triple.sh` remain for pinned older trees.
+`deploy/setup.sh` installs the latest strategy as V8.9 → `account-v89`.
+`deploy/runtime-kit-v88-system.service` pins V8.8 (`31f706a`) in `/opt/runtime-kit-v88`
+against `/var/lib/runtime-kit/account-v88` for side-by-side comparison.
 The installer only installs and initializes missing data (or recreates after
 `CLEAR_LEDGERS=1`). Starting is a separate explicit command. The `runtime-kit`
 account has no login shell; code is root-owned in `/opt/runtime-kit` (latest)
-and optionally `/opt/runtime-kit-v86` / `/opt/runtime-kit-v84` (pinned); account
-data is in `/var/lib/runtime-kit/account-v88` / `account-v86` / `account-v84`
+and optionally `/opt/runtime-kit-v88` (pinned); account
+data is in `/var/lib/runtime-kit/account-v89` / `account-v88`
 (mode 0700).
 Any pre-existing older ledger is left untouched and is refused by newer rule
 validation rather than converted.
@@ -41,8 +41,8 @@ reusing an existing privileged user named `runtime-kit`.
 ```sh
 sudo systemctl status runtime-kit.service
 sudo journalctl --namespace=runtime-kit -u runtime-kit.service -n 80 --no-pager
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py status --data-dir /var/lib/runtime-kit/account-v88
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py events --data-dir /var/lib/runtime-kit/account-v88
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py status --data-dir /var/lib/runtime-kit/account-v89
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py events --data-dir /var/lib/runtime-kit/account-v89
 sudo systemctl stop runtime-kit.service
 ```
 
@@ -94,7 +94,7 @@ monitoring for unattended operation.
 
 ```sh
 sudo systemctl stop runtime-kit.service
-# Back up /var/lib/runtime-kit/account-v88 (and any legacy ledger), including event-history/.
+# Back up /var/lib/runtime-kit/account-v89 (and any legacy ledger), including event-history/.
 git pull --ff-only
 sudo sh deploy/setup.sh
 sudo systemctl start runtime-kit.service
@@ -140,7 +140,7 @@ readable by the service. Symlinked config directories/files are refused.
 Send one explicit test message without starting trading or changing the account:
 
 ```sh
-sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py notify-test --data-dir /var/lib/runtime-kit/account-v88 --feishu-config /etc/runtime-kit/feishu.json
+sudo -u runtime-kit python3 -B /opt/runtime-kit/strategy_v82.py notify-test --data-dir /var/lib/runtime-kit/account-v89 --feishu-config /etc/runtime-kit/feishu.json
 ```
 
 Then restart the service to load the configuration:

@@ -400,12 +400,14 @@ class StrategyTests(unittest.TestCase):
         s = account()
         for _ in range(4):
             p, q = position(), quote()
-            # Loss ~31 U (>= 0.25R of ~101.6 U risk) counts as a significant loss.
+            # V8.9: cooldownMs=0 and symbolCooldownMs=0 leave cooldown timers at 0,
+            # while daily 15% halt remains enforced above.
             q.update(bid=97, ask=97.01)
             s["positions"][p["symbol"]] = p
             v.close_position(s, q, {q["symbol"]: q}, "TEST_LOSS")
-        self.assertEqual(s["cooldownUntil"], NOW + 1800000)
-        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
+        self.assertEqual(s["cooldownUntil"], 0)
+        self.assertEqual(s["markets"]["TEST0USDT"].get("cooldownUntil", 0), 0)
+        self.assertEqual(s["lossStreak"], 0)
 
     def test_scan_seven_positions_no_count_cap(self):
         # With portfolioRisk=8% (32 U) and minOrderRisk=1% (4 U), 4 LONG + 3 SHORT of ~4.3 U each = 7 positions.
@@ -816,10 +818,9 @@ class StrategyV83Tests(unittest.TestCase):
             self.assertEqual(p["qty"], 10)
             self.assertFalse(p["structureExit"]["partialTaken"])
 
-    def test_minor_losses_do_not_trigger_global_cooldown_and_any_close_sets_symbol_cooldown(self):
+    def test_minor_losses_do_not_trigger_global_cooldown_and_real_loss_sets_symbol_cooldown(self):
         s = account(["TEST0USDT", "TEST1USDT"])
-        # Four tiny losses (< 0.25R of ~101.6 U risk) must not trigger global cooldown,
-        # while any full close still sets 30m per-symbol cooldown on TEST0USDT only.
+        # V8.9 disables cooldowns (0ms): neither minor nor significant losses block re-entry.
         for _ in range(4):
             p, q = position("TEST0USDT"), quote("TEST0USDT")
             q.update(bid=99.5, ask=99.51, mark=99.5)
@@ -827,8 +828,8 @@ class StrategyV83Tests(unittest.TestCase):
             v.close_position(s, q, {"TEST0USDT": q}, "MINOR_LOSS")
         self.assertEqual(s["lossStreak"], 0)
         self.assertEqual(s["cooldownUntil"], 0)
-        self.assertEqual(s["markets"]["TEST0USDT"]["cooldownUntil"], NOW + 1800000)
-        # Significant loss (>= 0.25R) increments lossStreak and sets 30m cooldown on TEST0USDT only.
+        self.assertEqual(s["markets"]["TEST0USDT"].get("cooldownUntil", 0), 0)
+        # Significant loss (>= 0.25R) still tracks lossStreak, without locking re-entries.
         p, q = position("TEST0USDT"), quote("TEST0USDT")
         q.update(bid=96, ask=96.01, mark=96)
         s["positions"]["TEST0USDT"] = p
@@ -837,7 +838,7 @@ class StrategyV83Tests(unittest.TestCase):
         self.assertEqual(s["cooldownUntil"], 0)
         q0, q1 = quote("TEST0USDT"), quote("TEST1USDT")
         setup = dict(side="LONG", stopAnchor=99)
-        self.assertIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q0, setup, {"TEST0USDT": q0}, NOW + 1000, False))
+        self.assertNotIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q0, setup, {"TEST0USDT": q0}, NOW + 1000, False))
         self.assertNotIn("SYMBOL_LOSS_COOLDOWN", v.entry_blockers(s, q1, setup, {"TEST1USDT": q1}, NOW + 1000, False))
 
 
@@ -881,14 +882,15 @@ class StrategyV84Tests(unittest.TestCase):
         self.assertEqual(p["qty"], 10)
         self.assertFalse(p["structureExit"]["partialTaken"])
 
-    def test_winning_close_sets_per_symbol_cooldown_and_resets_loss_streak(self):
+    def test_winning_close_skips_per_symbol_cooldown_and_resets_loss_streak(self):
+        # V8.9: winning exits reset lossStreak without locking out second-leg re-entries.
         s, p, q = fixture("LONG")
         s["lossStreak"] = 3
         q.update(bid=112, ask=112.01, mark=112)
         v.close_position(s, q, {q["symbol"]: q}, "PROFIT_CLOSE")
         self.assertEqual(s["lossStreak"], 0)
         self.assertEqual(s["cooldownUntil"], 0)
-        self.assertEqual(s["markets"][q["symbol"]]["cooldownUntil"], NOW + 1800000)
+        self.assertEqual(s["markets"][q["symbol"]].get("cooldownUntil", 0), 0)
 
     def test_fast_stop_scan_is_noop_when_safe_and_closes_within_fast_cycle_on_mark_breach(self):
         class FastCollector:
@@ -941,19 +943,23 @@ class StrategyV85Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refusing conversion"):
             v.validate_state(legacy)
 
-    def test_zero_adverse_funding_filter_blocks_crowded_side_and_allows_favorable(self):
-        # LONG: positive funding (paying) blocked, zero or negative (receiving) allowed.
+    def test_baseline_adverse_funding_filter_allows_neutral_and_blocks_crowded(self):
+        # V8.9: baseline +0.01% (0.0001) allowed; strictly crowded (> 0.01%) blocked.
         s, q = account(), quote(side="LONG")
         q["fundingRate"] = 0.0001
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "LONG")
+        q["fundingRate"] = 0.00015
         res = v.signal_for(s, q, NOW)
         self.assertIsNone(res["side"])
         self.assertIn("ADVERSE_FUNDING_CROWDED", res["reasons"]["LONG"]["breakout"])
         q["fundingRate"] = -0.0005
         self.assertEqual(v.signal_for(s, q, NOW)["side"], "LONG")
 
-        # SHORT: negative funding (paying) blocked, zero or positive (receiving) allowed.
+        # SHORT: -0.01% allowed; deeper negative funding (< -0.01%) blocked.
         s, q = account(), quote(side="SHORT")
         q["fundingRate"] = -0.0001
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "SHORT")
+        q["fundingRate"] = -0.00015
         res = v.signal_for(s, q, NOW)
         self.assertIsNone(res["side"])
         self.assertIn("ADVERSE_FUNDING_CROWDED", res["reasons"]["SHORT"]["breakout"])
@@ -1106,6 +1112,24 @@ class StrategyV88Tests(unittest.TestCase):
         apply(s, q)
         self.assertEqual(p["stop"], 115)
         self.assertTrue(p["structureExit"]["stopMoved"])
+
+
+class StrategyV89Tests(unittest.TestCase):
+    def test_v89_rejects_legacy_v88_ledger_without_conversion(self):
+        legacy = v.new_state(NOW)
+        legacy.update(schema="bian-python-v88-1", portfolioVersion="V8.8-candidate", exitVariant="v88_review")
+        with self.assertRaisesRegex(ValueError, "refusing conversion"):
+            v.validate_state(legacy)
+
+    def test_v89_rules_funding_and_zero_cooldown_defaults(self):
+        self.assertEqual(v.RULES["maxAdverseFundingRate"], 0.0001)
+        self.assertEqual(v.RULES["cooldownMs"], 0)
+        self.assertEqual(v.RULES["symbolCooldownMs"], 0)
+        self.assertFalse(v.RULES["symbolCooldownOnAnyClose"])
+        # Baseline +0.005% funding must allow LONG breakout.
+        s, q = account(), quote(side="LONG")
+        q["fundingRate"] = 0.00005
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "LONG")
 
 
 if __name__ == "__main__":
