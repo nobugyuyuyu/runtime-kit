@@ -120,8 +120,8 @@ class FeishuTests(unittest.TestCase):
     def test_format_includes_action_all_positions_balance_and_saved_quote_times(self):
         state, summary, event = sample()
         before = copy.deepcopy((event, summary))
-        text = f.format_message(event, summary, 400)
-        for fragment in ("开仓", "模拟成交价：100", "余额：399.5000 U", "权益：399.5000 U", "全部持仓：1 笔",
+        text = f.format_message(event, summary, 500)
+        for fragment in ("开仓", "模拟成交价：100", "余额：499.5000 U", "权益：499.5000 U", "全部持仓：1 笔",
                          "本笔累计 -0.5000 U", "TEST0USDT 多 5x", "保存快照", "sample-event", "报价时间"):
             self.assertIn(fragment, text)
         self.assertEqual((event, summary), before)
@@ -134,9 +134,9 @@ class FeishuTests(unittest.TestCase):
                                ("FUNDING", "本次资金费净影响：-0.1000")):
             with self.subTest(kind=kind):
                 changed = dict(event, type=kind, previousStop=90, stop=95, fundingCost=.1, tradePnlIncludingCosts=-2)
-                text = f.format_message(changed, summary, 400)
+                text = f.format_message(changed, summary, 500)
                 self.assertIn(fragment, text)
-                self.assertEqual(text.count("余额：399.5000 U"), 1)
+                self.assertEqual(text.count("余额：499.5000 U"), 1)
                 if kind in ("STOP_ADJUSTED", "FUNDING"):
                     self.assertNotIn("模拟成交价", text)
 
@@ -503,7 +503,7 @@ class FeishuIntegrationTests(unittest.TestCase):
                     v.run_account(root, once=True, collector_factory=FakeCollector)
             client.send.assert_not_called()
             saved = v.load_state(root)
-            self.assertEqual(saved["balance"], 400)
+            self.assertEqual(saved["balance"], 500)
             self.assertFalse(saved["events"])
             self.assertNotIn("feishuOutbox", saved)
 
@@ -555,7 +555,7 @@ class FeishuIntegrationTests(unittest.TestCase):
             self.assertEqual(card["schema"], "2.0")
             text = json.dumps(card, ensure_ascii=False)
             self.assertIn("测试消息（未执行交易）", text)
-            self.assertIn("余额 **400.0000 U**", text)
+            self.assertIn("余额 **500.0000 U**", text)
             self.assertIn("持仓信息 · 0 笔", text)
             self.assertEqual((root / "state.json").read_bytes(), before)
 

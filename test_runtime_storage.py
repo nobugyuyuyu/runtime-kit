@@ -48,7 +48,7 @@ class RuntimeStorageTests(unittest.TestCase):
             events, dropped = v.read_events(root)
             self.assertEqual(len(events) + dropped, 1000)
             self.assertEqual([e["id"] for e in events], [str(i) for i in range(dropped, 1000)])
-            self.assertEqual(state["balance"], 400)
+            self.assertEqual(state["balance"], 500)
             v.commit_state(root, state)
             self.assertEqual(v.read_events(root), (events, dropped))
 
@@ -69,7 +69,7 @@ class RuntimeStorageTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     v.commit_state(root, attempted)
             self.assertEqual(v.read_events(root), ([], 0))
-            self.assertEqual(v.load_state(root)["balance"], 400)
+            self.assertEqual(v.load_state(root)["balance"], 500)
             self.assertTrue(list((root / "event-history").glob("*.json")))
             v.commit_state(root, old)
             self.assertFalse(list((root / "event-history").glob("*.json")))
@@ -213,7 +213,7 @@ class RuntimeStorageTests(unittest.TestCase):
                 v.run_account(root, once=True)
                 send.assert_not_called()
             saved = v.load_state(root)
-            self.assertEqual(saved["balance"], 400)
+            self.assertEqual(saved["balance"], 500)
             self.assertEqual(saved["runtime"]["api"]["cooldownUntil"], until)
             self.assertIsNone(saved["lastScanAt"])
             self.assertEqual(saved["runStatus"], "PAUSED")

@@ -121,7 +121,7 @@ class TerminalViewTests(unittest.TestCase):
                 if mode == "json":
                     payload = json.loads(output.getvalue())
                     self.assertEqual(payload["positions"][0]["qty"], 10)
-                    self.assertEqual(payload["balance"], 399.5)
+                    self.assertEqual(payload["balance"], 499.5)
                 else:
                     self.assertIn("持仓收益", output.getvalue())
                     self.assertIn("已暂停", output.getvalue())
@@ -139,7 +139,7 @@ class TerminalViewTests(unittest.TestCase):
             with patch.object(strategy, "now_ms", return_value=NOW + 45000), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(strategy.main(["status", "--data-dir", str(root)]), 0)
             equity_line = next(line for line in output.getvalue().splitlines() if "权益(U)" in line)
-            self.assertIn("399.5000", equity_line)
+            self.assertIn("499.5000", equity_line)
             self.assertIn("已过期，仅历史估值", output.getvalue())
             self.assertIn("45.0", output.getvalue())
             self.assertEqual((root / "state.json").read_bytes(), before)
@@ -148,7 +148,7 @@ class TerminalViewTests(unittest.TestCase):
                 self.assertEqual(strategy.main(["status", "--data-dir", str(root), "--format", "json"]), 0)
             payload = json.loads(output.getvalue())
             self.assertIsNone(payload["equity"])
-            self.assertEqual(payload["savedSnapshot"]["equity"], 399.5)
+            self.assertEqual(payload["savedSnapshot"]["equity"], 499.5)
             self.assertEqual(payload["savedSnapshot"]["positions"][0]["quoteStatus"], "STALE")
             self.assertEqual(payload["savedSnapshot"]["valuationBasis"], "SAVED_QUOTES_AT_SCAN_COMPLETION")
 

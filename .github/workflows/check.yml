@@ -34,11 +34,11 @@ jobs:
           import os
           import stat
           from pathlib import Path
-          path = Path('/var/lib/runtime-kit/account-v89/state.json')
+          path = Path('/var/lib/runtime-kit/account-v90/state.json')
           state = json.loads(path.read_text())
-          assert state['balance'] == 400 and state['runStatus'] == 'PAUSED'
+          assert state['balance'] == 500 and state['runStatus'] == 'PAUSED'
           assert not state['positions'] and not state['events']
-          state['balance'] = 399.25
+          state['balance'] = 499.25
           path.write_text(json.dumps(state))
           config = Path('/etc/runtime-kit/feishu.json')
           assert json.loads(config.read_text()) == {'webhook_url': '', 'secret': ''}
@@ -56,8 +56,8 @@ jobs:
           import json
           import stat
           from pathlib import Path
-          state = json.loads(Path('/var/lib/runtime-kit/account-v89/state.json').read_text())
-          assert state['balance'] == 399.25 and state['runStatus'] == 'PAUSED'
+          state = json.loads(Path('/var/lib/runtime-kit/account-v90/state.json').read_text())
+          assert state['balance'] == 499.25 and state['runStatus'] == 'PAUSED'
           config = Path('/etc/runtime-kit/feishu.json')
           assert json.loads(config.read_text())['secret'] == 'offline-preservation-test'
           assert config.stat().st_uid == 0

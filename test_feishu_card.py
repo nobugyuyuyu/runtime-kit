@@ -29,7 +29,7 @@ class CardTests(unittest.TestCase):
         state, summary, event = sample()
         history = c.closing_history([close(event)], state["accountId"], NOW)
         before = copy.deepcopy((event, summary, history))
-        cards = c.format_cards(event, summary, 400, history)
+        cards = c.format_cards(event, summary, 500, history)
         self.assertEqual(len(cards), 1)
         card = cards[0]
         self.assertEqual(card["schema"], "2.0")
@@ -37,10 +37,10 @@ class CardTests(unittest.TestCase):
         self.assertEqual(card["config"]["width_mode"], "fill")
         self.assertEqual(set(tables(card)), {"positions", "closes"})
         text = json.dumps(card, ensure_ascii=False)
-        for fragment in ("1、账户快照", "2、持仓信息", "3、最近 12 小时平仓", "399.5000 U", "sample-event", "保存快照"):
+        for fragment in ("1、账户快照", "2、持仓信息", "3、最近 12 小时平仓", "499.5000 U", "sample-event", "保存快照"):
             self.assertIn(fragment, text)
         self.assertEqual(tables(card)["closes"]["rows"][0]["net"], "+2.5000")
-        self.assertIn("V8.9 · PAPER_ONLY", card["header"]["subtitle"]["content"])
+        self.assertIn("V9.0 · PAPER_ONLY", card["header"]["subtitle"]["content"])
         legacy_card = c.format_cards(dict(event, portfolioVersion="V8.2-candidate"), summary, 400, history)[0]
         self.assertIn("V8.2 · PAPER_ONLY", legacy_card["header"]["subtitle"]["content"])
         self.assertEqual((event, summary, history), before)
