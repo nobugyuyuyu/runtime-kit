@@ -49,7 +49,7 @@ def position(symbol="TEST0USDT", side="LONG", qty=10, distance=10):
     q = quote(symbol, side)
     p = dict(symbol=symbol, side=side, entry=100, stop=100 - v.direction(side) * distance,
              initialDistance=distance, qty=qty, originalQty=qty, leverage=5, tradeNet=-0.5,
-             entryType="DONCHIAN_4H_BREAKOUT", triggerCloseTime=q["candle"]["closeTime"], openedAt=NOW,
+             entryType="DONCHIAN_1H_BREAKOUT", triggerCloseTime=q["candle"]["closeTime"], openedAt=NOW,
              lastFundingTime=NOW, instrument=copy.deepcopy(I))
     v.initialize_exit(p, q)
     return p
@@ -132,12 +132,12 @@ class StrategyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.validate_state(s)
 
-    def test_symmetric_4h_donchian_breakout_and_priority_score(self):
+    def test_symmetric_1h_donchian_breakout_and_priority_score(self):
         for side in ("LONG", "SHORT"):
             s, q = account(), quote(side=side)
             q["fundingRate"] = -0.0002 if side == "LONG" else 0.0002
             setup = v.signal_for(s, q, NOW)
-            self.assertEqual((setup["side"], setup["entryType"]), (side, "DONCHIAN_4H_BREAKOUT"))
+            self.assertEqual((setup["side"], setup["entryType"]), (side, "DONCHIAN_1H_BREAKOUT"))
             # Favorable funding (-d * fr * 10000 = +2.0) + volumeRatio (2.0) = 4.0
             self.assertAlmostEqual(setup["priorityScore"], 4.0)
 
@@ -149,7 +149,7 @@ class StrategyTests(unittest.TestCase):
             lambda s, q: q.update(ask=102),
             lambda s, q: q.update(time=NOW - 31000),
             lambda s, q: q["candle"].update(closeTime=NOW),
-            lambda s, q: q["candle"].update(closeTime=NOW - 1800001),
+            lambda s, q: q["candle"].update(closeTime=NOW - 900001),
             lambda s, q: s.update(strategyV7EnabledAt=NOW),
             lambda s, q: s["markets"][q["symbol"]].update(lastEntryCandle=q["candle"]["closeTime"]),
         ):
@@ -226,11 +226,11 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(v.risk_of(p), risk / 2)
 
     def test_stop_trend_and_gap_override_review(self):
-        for reason in ("OBSERVED_STOP_BREACH", "CONFIRMED_4H_DONCHIAN_EXIT", "CHECK_GAP_OVER_3_MINUTES"):
+        for reason in ("OBSERVED_STOP_BREACH", "CONFIRMED_1H_DONCHIAN_EXIT", "CHECK_GAP_OVER_3_MINUTES"):
             s, p, q = fixture()
             if reason == "OBSERVED_STOP_BREACH":
                 q.update(bid=89, mark=89)
-            elif reason == "CONFIRMED_4H_DONCHIAN_EXIT":
+            elif reason == "CONFIRMED_1H_DONCHIAN_EXIT":
                 q["time"] += v.BAR
                 q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 93)
                 q["exitLow"] = 94
@@ -508,10 +508,10 @@ class CollectorTests(unittest.TestCase):
         bars = [dict(high=101, low=99, close=100) for _ in range(100)]
         self.assertEqual(v.atr(bars), 2)
 
-    def raw_bars(self, interval):
+    def raw_bars(self, interval, count=65):
         end = NOW // interval * interval
-        return [[end - (65 - n) * interval, "100", "101", "99", "100", "200",
-                 end - (64 - n) * interval - 1] for n in range(65)]
+        return [[end - (count - n) * interval, "100", "101", "99", "100", "200",
+                 end - (count - 1 - n) * interval - 1] for n in range(count)]
 
     def fetcher(self, endpoint, params):
         symbol = params.get("symbol", "TEST0USDT")
@@ -522,8 +522,9 @@ class CollectorTests(unittest.TestCase):
         if endpoint == "premiumIndex":
             return dict(symbol=symbol, time=NOW, markPrice="100", lastFundingRate="-0.0001")
         if endpoint == "klines":
-            interval = {"4h": v.BAR, "1h": v.HOUR_BAR}[params["interval"]]
-            return self.raw_bars(interval)
+            interval = {"4h": v.FOUR_HOUR_BAR, "1h": v.BAR}[params["interval"]]
+            count = 250 if params["interval"] == "1h" else 65
+            return self.raw_bars(interval, count)
         if endpoint == "fundingRate":
             return []
         raise AssertionError("Unexpected endpoint " + endpoint)
@@ -758,16 +759,16 @@ class StrategyV83Tests(unittest.TestCase):
             self.assertIsNone(res_dc["side"])
             self.assertIn("NO_10D_DONCHIAN_BREAKOUT", res_dc["reasons"][side]["breakout"])
 
-    def test_breakout_lookback_uses_60_closed_4h_bars_and_exit_uses_30(self):
+    def test_breakout_lookback_uses_240_closed_1h_bars_and_exit_uses_120(self):
         def fetch(endpoint, params):
             raw = CollectorTests().fetcher(endpoint, params)
-            if endpoint == "klines" and params["interval"] == "4h":
-                # 65 closed bars: index -61 is inside 60-bar entry window, outside 30-bar exit window.
-                raw[-61][2] = "112.5"
-                raw[-61][3] = "88.5"
-                # index -31 is inside 30-bar exit window.
-                raw[-31][2] = "107.0"
-                raw[-31][3] = "93.0"
+            if endpoint == "klines" and params["interval"] == "1h":
+                # 250 closed 1h bars: index -241 is inside 240-bar (10d) entry window, outside 120-bar exit window.
+                raw[-241][2] = "112.5"
+                raw[-241][3] = "88.5"
+                # index -121 is inside 120-bar (5d) exit window.
+                raw[-121][2] = "107.0"
+                raw[-121][3] = "93.0"
             return raw
         c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
         try:
@@ -786,23 +787,23 @@ class StrategyV83Tests(unittest.TestCase):
         self.assertIsNotNone(order)
         self.assertGreaterEqual(order["distance"] / order["entry"], 0.04 - 1e-6)
 
-    def test_4h_donchian_channel_exit_after_entry_bar(self):
+    def test_1h_donchian_channel_exit_after_entry_bar(self):
         for side in ("LONG", "SHORT"):
             s, p, q = fixture(side)
             d = v.direction(side)
-            # Same 4h bar as entry does NOT trigger channel exit.
+            # Same 1h bar as entry does NOT trigger channel exit.
             q["exitLow"] = 105 if d > 0 else 94
             q["exitHigh"] = 106 if d > 0 else 95
             apply(s, q)
             self.assertIn(p["symbol"], s["positions"])
-            # Next closed 4h bar closing beyond 5d channel triggers CONFIRMED_4H_DONCHIAN_EXIT.
+            # Next closed 1h bar closing beyond 5d channel triggers CONFIRMED_1H_DONCHIAN_EXIT.
             q["time"] += v.BAR
             q["candle"] = bar(q["candle"]["closeTime"] + v.BAR, 93 if d > 0 else 107)
             q["exitLow"] = 94
             q["exitHigh"] = 106
             apply(s, q)
             self.assertNotIn(p["symbol"], s["positions"])
-            self.assertEqual(s["events"][-1]["reason"], "CONFIRMED_4H_DONCHIAN_EXIT")
+            self.assertEqual(s["events"][-1]["reason"], "CONFIRMED_1H_DONCHIAN_EXIT")
 
     def test_partial_close_suppressed_after_profit_trailing_activates(self):
         for side in ("LONG", "SHORT"):
@@ -1037,17 +1038,18 @@ class StrategyV86Tests(unittest.TestCase):
         self.assertFalse(any(e["type"] == "PARTIAL_CLOSE" for e in s_l["events"]))
 
 
-class StrategyV90Tests(unittest.TestCase):
-    def test_v90_rejects_legacy_v89_ledger_without_conversion(self):
+class StrategyV91Tests(unittest.TestCase):
+    def test_v91_rejects_legacy_v90_ledger_without_conversion(self):
         legacy = v.new_state(NOW)
-        legacy.update(schema="bian-python-v89-1", portfolioVersion="V8.9-candidate", exitVariant="v89_review")
+        legacy.update(schema="bian-python-v90-1", portfolioVersion="V9.0-candidate", exitVariant="v90_turtle_4h")
         with self.assertRaisesRegex(ValueError, "refusing conversion"):
             v.validate_state(legacy)
 
-    def test_v90_rules_and_500_balance_defaults(self):
+    def test_v91_rules_1h_trigger_and_4h_atr_defaults(self):
         self.assertEqual(v.INITIAL_BALANCE, 500.0)
-        self.assertEqual(v.BAR, 4 * 3600000)
-        self.assertEqual(v.RULES["timeframe"], "4h")
+        self.assertEqual(v.BAR, 3600000)
+        self.assertEqual(v.FOUR_HOUR_BAR, 4 * 3600000)
+        self.assertEqual(v.RULES["timeframe"], "1h")
         self.assertEqual(v.RULES["tradeRisk"], 0.015)
         self.assertEqual(v.RULES["portfolioRisk"], 0.075)
         self.assertEqual(v.RULES["sameSideRisk"], 0.055)
@@ -1055,24 +1057,22 @@ class StrategyV90Tests(unittest.TestCase):
         self.assertEqual(v.RULES["stopFraction"], 0.04)
         self.assertEqual(v.RULES["trailAtr"], 4.0)
         self.assertEqual(v.RULES["trailActivateR"], 1.5)
-        self.assertEqual(v.RULES["breakoutBars"], 60)
-        self.assertEqual(v.RULES["exitBars"], 30)
+        self.assertEqual(v.RULES["breakoutBars"], 240)
+        self.assertEqual(v.RULES["exitBars"], 120)
         self.assertFalse(v.RULES["pyramidEnabled"])
         self.assertEqual(v.RULES["cooldownMs"], 0)
         self.assertEqual(v.RULES["symbolCooldownMs"], 0)
 
-    def test_v90_scan_prioritizes_favorable_funding_carry(self):
+    def test_v91_scan_prioritizes_favorable_funding_carry(self):
         names = ["CROWDUSDT", "CARRYUSDT"]
         s = account(names)
         collector = FakeCollector(names)
-        # Make each position consume ~5.5% (sameSideRisk) so only the top-ranked candidate fits!
         q_crowd = quote("CROWDUSDT", "LONG")
-        q_crowd["fundingRate"] = 0.0010  # paying funding -> lower priorityScore
+        q_crowd["fundingRate"] = 0.0010
         q_carry = quote("CARRYUSDT", "LONG")
-        q_carry["fundingRate"] = -0.0010  # receiving funding -> higher priorityScore
+        q_carry["fundingRate"] = -0.0010
         collector.overrides["CROWDUSDT"] = q_crowd
         collector.overrides["CARRYUSDT"] = q_carry
-        # Pre-fill one existing LONG so only 1 slot remains under sameSideRisk (5.5% = 27.5 U)
         s["markets"]["HELDUSDT"] = dict(instrument=copy.deepcopy(I), lastValidCheck=NOW - 60000, lastEntryCandle=None)
         p_held = position("HELDUSDT", "LONG", 19 / 1.16, 1)
         p_held["leverage"] = 10

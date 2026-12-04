@@ -40,7 +40,7 @@ class CardTests(unittest.TestCase):
         for fragment in ("1、账户快照", "2、持仓信息", "3、最近 12 小时平仓", "499.5000 U", "sample-event", "保存快照"):
             self.assertIn(fragment, text)
         self.assertEqual(tables(card)["closes"]["rows"][0]["net"], "+2.5000")
-        self.assertIn("V9.0 · PAPER_ONLY", card["header"]["subtitle"]["content"])
+        self.assertIn("V9.1 · PAPER_ONLY", card["header"]["subtitle"]["content"])
         legacy_card = c.format_cards(dict(event, portfolioVersion="V8.2-candidate"), summary, 400, history)[0]
         self.assertIn("V8.2 · PAPER_ONLY", legacy_card["header"]["subtitle"]["content"])
         self.assertEqual((event, summary, history), before)

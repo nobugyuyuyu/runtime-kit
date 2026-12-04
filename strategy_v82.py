@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Standalone V9.0 paper trader. Python 3.9+, standard library, no real orders.
+"""Standalone V9.1 paper trader. Python 3.9+, standard library, no real orders.
 
-4h multi-day Donchian trend follower (10d breakout / 5d channel exit) with
-funding-carry priority ranking:
-- Enters on closed 4h breakouts of the prior 60 closed 4h bars (10d) aligned
-  with 4h EMA20, prioritizing favorable funding + volume expansion.
+1h-triggered multi-day Donchian trend follower (10d breakout / 5d channel exit)
+with 4h ATR volatility sizing and funding-carry priority ranking:
+- Enters on closed 1h breakouts of the prior 240 closed 1h bars (10d) aligned
+  with 4h EMA20, prioritizing favorable funding + 1h volume expansion.
 - Exits via real-time mark-price stop (max(2.5*ATR4h, 4%)), 4*ATR4h profit
-  trailing after +1.5R, or 4h close beyond the opposite 30-bar (5d) channel.
+  trailing after +1.5R, or 1h close beyond the opposite 120-bar (5d) channel.
 - Risk budgets: 1.5% trade / 7.5% portfolio / 5.5% same-side / 15% daily halt.
 An independent ledger is mandatory. Nothing runs on import or without `run`.
 """
@@ -38,25 +38,26 @@ import binance_ws
 from request_limits import RequestLimits
 
 
-VERSION = "V9.0-candidate"
-SCHEMA = "bian-python-v90-1"
-EXIT_VARIANT = "v90_turtle_4h"
+VERSION = "V9.1-candidate"
+SCHEMA = "bian-python-v91-1"
+EXIT_VARIANT = "v91_turtle_1h"
 INITIAL_BALANCE = 500.0
 HOUR_BAR = 3600000
-BAR = 4 * HOUR_BAR
+BAR = HOUR_BAR
+FOUR_HOUR_BAR = 4 * HOUR_BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
-             timeframe="4h", rankSize=25, rankVolumeSize=35, rankVolumeMinAbsChangePct=0.0,
+             timeframe="1h", rankSize=25, rankVolumeSize=35, rankVolumeMinAbsChangePct=0.0,
              maxAdverseFundingRate=None, wsStopWatch=True,
              tradeRisk=0.015, minOrderRisk=0.0075, portfolioRisk=0.075, sameSideRisk=0.055,
              tradeMargin=0.15, portfolioMargin=0.40, leverage=10,
              dailyLoss=0.15, stopAtr=2.5, stopFraction=0.04,
              trailAtr=4.0, trailActivateR=1.5,
-             breakoutBars=60, exitBars=30,
+             breakoutBars=240, exitBars=120,
              partialOnlyBeforeProfit=True, partialMaxR=-0.3, partialSides="NONE",
              pyramidEnabled=False,
              stopTriggerPrice="MARK", fastStopCheckSec=10,
-             entryMs=1800000, entryAtr=0.75, quoteMs=30000,
+             entryMs=900000, entryAtr=0.75, quoteMs=30000,
              gapMs=180000, lossCount=4, lossRiskThreshold=0.25,
              cooldownMs=0, symbolCooldownMs=0, symbolCooldownOnAnyClose=False)
 BAR_FIELDS = ("openTime", "closeTime", "open", "high", "low", "close", "volume")
@@ -132,7 +133,7 @@ def partial_allowed_for(side):
 
 
 def new_state(timestamp):
-    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v90-" + str(uuid.uuid4()),
+    return dict(schema=SCHEMA, mode="PAPER_ONLY", accountId="python-v91-" + str(uuid.uuid4()),
                 portfolioVersion=VERSION, portfolioRules=copy.deepcopy(RULES), exitVariant=EXIT_VARIANT,
                 initialBalance=INITIAL_BALANCE, balance=INITIAL_BALANCE, startedAt=timestamp, strategyV7EnabledAt=timestamp,
                 runStatus="PAUSED", positions={}, markets={}, events=[], exitHistories={},
@@ -250,7 +251,7 @@ def signal_for(state, q, timestamp, change_pct=None):
         reasons[side] = dict(breakout=failed)
         if not failed:
             score = -d * q["fundingRate"] * 10000.0 + q["volumeRatio"]
-            matches.append(dict(side=side, entryType="DONCHIAN_4H_BREAKOUT",
+            matches.append(dict(side=side, entryType="DONCHIAN_1H_BREAKOUT",
                                 stopAnchor=c["low"] if d > 0 else c["high"], priorityScore=score))
     return dict(matches[0] if matches else dict(side=None, entryType=None, priorityScore=None), reasons=reasons,
                 triggerCloseTime=c["closeTime"], signalAgeSeconds=(timestamp - c["closeTime"]) / 1000)
@@ -539,7 +540,7 @@ def manage_position(state, q, quotes):
     elif (finite(channel_level) and finite(candle.get("close")) and finite(candle.get("closeTime"))
           and candle["closeTime"] > p["triggerCloseTime"]
           and d * (candle["close"] - channel_level) < 0):
-        reason = "CONFIRMED_4H_DONCHIAN_EXIT"
+        reason = "CONFIRMED_1H_DONCHIAN_EXIT"
     if reason:
         return close_position(state, q, quotes, reason)
     action = decide_exit(p, q)
@@ -951,7 +952,7 @@ def atr(bars, length=14):
     return value
 
 
-def closed_candles(raw, timestamp, interval):
+def closed_candles(raw, timestamp, interval, min_bars=60):
     if not isinstance(raw, list):
         raise ValueError("Missing candles")
     bars = []
@@ -965,7 +966,7 @@ def closed_candles(raw, timestamp, interval):
                 or (bars and bar["openTime"] - bars[-1]["openTime"] != interval)):
             raise ValueError("Invalid or discontinuous candles")
         bars.append(bar)
-    if len(bars) < 61 or timestamp - bars[-1]["closeTime"] > interval + 60000:
+    if len(bars) < min_bars or timestamp - bars[-1]["closeTime"] > interval + 60000:
         raise ValueError("Insufficient or stale closed candles")
     return bars
 
@@ -1093,6 +1094,7 @@ class BinancePublic:
             raise ValueError("Invalid symbol")
         requests = dict(time=("time", {}), book=("ticker/bookTicker", dict(symbol=symbol)),
                         premium=("premiumIndex", dict(symbol=symbol)),
+                        one_hour=("klines", dict(symbol=symbol, interval="1h", limit=260)),
                         four_hour=("klines", dict(symbol=symbol, interval="4h", limit=100)))
         if position:
             requests["funding"] = ("fundingRate", dict(symbol=symbol, startTime=int(position["lastFundingTime"] + 1), limit=1000))
@@ -1107,21 +1109,23 @@ class BinancePublic:
         validate_quote(q, symbol, self.clock())
         if position and (not isinstance(q["funding"], list) or len(q["funding"]) >= 1000):
             raise ValueError("Missing or potentially truncated funding history")
-        four_hour = closed_candles(raw["four_hour"], timestamp, BAR)
-        c4 = [b["close"] for b in four_hour]
-        mean_volume = sum(b["volume"] for b in four_hour[-13:-1]) / 12
-        if mean_volume <= 0:
-            raise ValueError("No baseline trading volume")
         lookback = RULES["breakoutBars"]
         exit_lookback = RULES["exitBars"]
-        q.update(spread=(q["ask"] - q["bid"]) / q["mark"], candle=four_hour[-1], atr=atr(four_hour),
+        one_hour = closed_candles(raw["one_hour"], timestamp, BAR, min_bars=lookback + 1)
+        four_hour = closed_candles(raw["four_hour"], timestamp, FOUR_HOUR_BAR, min_bars=60)
+        c1 = [b["close"] for b in one_hour]
+        c4 = [b["close"] for b in four_hour]
+        mean_volume = sum(b["volume"] for b in one_hour[-13:-1]) / 12
+        if mean_volume <= 0:
+            raise ValueError("No baseline trading volume")
+        q.update(spread=(q["ask"] - q["bid"]) / q["mark"], candle=one_hour[-1], atr=atr(four_hour),
                  ema4h=ema(c4, 20),
-                 pullback=dict(candle=four_hour[-2], priorCandle=four_hour[-3], ema=ema(c4[:-1], 20)),
-                 priorHigh=max(b["high"] for b in four_hour[-lookback - 1:-1]),
-                 priorLow=min(b["low"] for b in four_hour[-lookback - 1:-1]),
-                 exitHigh=max(b["high"] for b in four_hour[-exit_lookback - 1:-1]),
-                 exitLow=min(b["low"] for b in four_hour[-exit_lookback - 1:-1]),
-                 volumeRatio=four_hour[-1]["volume"] / mean_volume)
+                 pullback=dict(candle=one_hour[-2], priorCandle=one_hour[-3], ema=ema(c1[:-1], 20)),
+                 priorHigh=max(b["high"] for b in one_hour[-lookback - 1:-1]),
+                 priorLow=min(b["low"] for b in one_hour[-lookback - 1:-1]),
+                 exitHigh=max(b["high"] for b in one_hour[-exit_lookback - 1:-1]),
+                 exitLow=min(b["low"] for b in one_hour[-exit_lookback - 1:-1]),
+                 volumeRatio=one_hour[-1]["volume"] / mean_volume)
         return q
 
 
@@ -1486,7 +1490,7 @@ def run_account(root, once=False, collector_factory=BinancePublic, output_format
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V9.0 PAPER_ONLY 4h turtle strategy. No real orders, no automatic start.")
+    parser = argparse.ArgumentParser(description="V9.1 PAPER_ONLY 1h-triggered 10d/5d turtle strategy. No real orders, no automatic start.")
     parser.add_argument("command", choices=("init", "status", "run", "pause", "events", "notify-test"))
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated NEW Python account directory; never the JS account")
     parser.add_argument("--once", action="store_true", help="With run: explicitly execute one scan, then pause")
