@@ -68,6 +68,7 @@ EVENT_BATCH = 200
 EVENT_ARCHIVES = 16
 EVENT_ARCHIVE_BYTES = 1024 * 1024
 MIN_FREE_BYTES = 128 * 1024 * 1024
+MIN_QUOTE_VOLUME_24H = 5000000.0
 
 
 class StorageFull(OSError):
@@ -1049,7 +1050,8 @@ class BinancePublic:
             try:
                 row = dict(symbol=x["symbol"], changePct=number(x["priceChangePercent"]), last=number(x["lastPrice"]),
                            quoteVolume=number(x["quoteVolume"]), closeTime=number(x["closeTime"]))
-                if row["last"] > 0 and row["quoteVolume"] > 0 and abs(timestamp - row["closeTime"]) <= 120000:
+                if (row["last"] > 0 and row["quoteVolume"] >= MIN_QUOTE_VOLUME_24H
+                        and abs(timestamp - row["closeTime"]) <= 120000):
                     rows.append(row)
             except (ValueError, KeyError):
                 continue

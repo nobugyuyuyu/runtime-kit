@@ -594,6 +594,23 @@ class CollectorTests(unittest.TestCase):
         finally:
             c.close()
 
+    def test_rank_excludes_illiquid_symbols_below_5m_quote_volume(self):
+        contracts = [contract("LIQUIDUSDT"), contract("ILLIQUIDUSDT")]
+        tickers = [
+            dict(symbol="LIQUIDUSDT", priceChangePercent="10", lastPrice="100",
+                 quoteVolume="5000000", closeTime=NOW),
+            dict(symbol="ILLIQUIDUSDT", priceChangePercent="50", lastPrice="100",
+                 quoteVolume="4999999", closeTime=NOW),
+        ]
+        def fetch(endpoint, params):
+            return {"time": dict(serverTime=NOW), "exchangeInfo": dict(symbols=contracts), "ticker/24hr": tickers}[endpoint]
+        c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
+        try:
+            u = c.universe()
+            self.assertEqual([m["symbol"] for m in u["members"]], ["LIQUIDUSDT"])
+        finally:
+            c.close()
+
     def test_instrument_constraints(self):
         self.assertEqual(v.parse_instrument(contract("TEST0USDT")), I)
         item = contract("TEST0USDT")
