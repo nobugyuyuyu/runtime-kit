@@ -668,19 +668,28 @@ def run_live(root, config_path, once=False, dry_run=False, feishu_config=None):
             collector.stopped = stop.is_set
             while not stop.is_set():
                 started = time.monotonic()
-                next_state = copy.deepcopy(state)
-                result = live_scan(next_state, collector, client, stopped=stop.is_set, dry_run=dry_run)
-                next_state["runtime"] = dict(
-                    scanDurationSeconds=round(time.monotonic() - started, 3),
-                    completedAt=v.now_ms(),
-                    dryRun=dry_run,
-                    api=collector.limits.snapshot(),
-                )
-                notifier.stage(next_state, result)
-                v.commit_state(root, next_state)
-                state = next_state
-                notifier.wake.set()
-                v.append_scan(root, result)
+                try:
+                    next_state = copy.deepcopy(state)
+                    result = live_scan(next_state, collector, client, stopped=stop.is_set, dry_run=dry_run)
+                    next_state["runtime"] = dict(
+                        scanDurationSeconds=round(time.monotonic() - started, 3),
+                        completedAt=v.now_ms(),
+                        dryRun=dry_run,
+                        api=collector.limits.snapshot(),
+                    )
+                    notifier.stage(next_state, result)
+                    next_state["runtime"]["feishuEnabled"] = notifier.enabled
+                    next_state["runtime"]["feishuLocalError"] = notifier.last_log
+                    v.commit_state(root, next_state)
+                    state = next_state
+                    notifier.wake.set()
+                    v.append_scan(root, result)
+                except bl.BinanceAPIError as exc:
+                    print(f"LIVE_SCAN_TRANSIENT_ERROR: {exc}", file=sys.stderr, flush=True)
+                    if once:
+                        raise
+                    stop.wait(30.0)
+                    continue
                 if once:
                     break
                 wait = max(1.0, 60.0 - (time.monotonic() - started))
@@ -689,7 +698,7 @@ def run_live(root, config_path, once=False, dry_run=False, feishu_config=None):
             if collector is not None:
                 collector.close()
             if notifier is not None:
-                notifier.stop()
+                notifier.close()
             state.update(runStatus="PAUSED", pausedAt=v.now_ms(), pauseReason="STOPPED_LIVE_NO_LIQUIDATION")
             v.save_json(root / "state.json", state)
 
