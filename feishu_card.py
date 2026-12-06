@@ -163,9 +163,14 @@ def build_card(event, snapshot, initial_balance, history, positions, closes, pos
     if pages > 1:
         title += "（%d/%d）" % (page, pages)
     version = view.clean(event.get("portfolioVersion") or "V9.1").split("-")[0]
+    is_live = event.get("mode") == "LIVE_REAL_MONEY"
+    mode_tag = "LIVE · 实盘" if is_live else "PAPER_ONLY"
+    header_tpl = "orange" if is_live else "blue"
+    if is_live:
+        title = title.replace("模拟交易 · ", "实盘交易 · ", 1)
     return dict(schema="2.0", config=dict(width_mode="fill", summary=dict(content=title)),
-                header=dict(template="blue", title=dict(tag="plain_text", content=title),
-                            subtitle=dict(tag="plain_text", content=view.timestamp(event.get("time")) + " 北京时间 · " + version + " · PAPER_ONLY")),
+                header=dict(template=header_tpl, title=dict(tag="plain_text", content=title),
+                            subtitle=dict(tag="plain_text", content=view.timestamp(event.get("time")) + " 北京时间 · " + version + " · " + mode_tag)),
                 body=dict(direction="vertical", padding="12px", vertical_spacing="8px", elements=elements))
 
 
