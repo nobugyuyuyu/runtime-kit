@@ -209,6 +209,32 @@ class LiveV91OrchestratorTests(unittest.TestCase):
         self.assertEqual(client.calls[1][2], old_oid)
         self.assertTrue(any(e["type"] == "STOP_ADJUSTED" for e in res["events"]))
 
+    def test_trailing_stop_handles_4130_by_cancelling_old_then_placing_new(self):
+        s = self._live_state(max_capital=500.0)
+        client = FakeBinanceLiveClient(wallet=500.0, margin=500.0)
+        collector = FakeCollector(["TEST0USDT"])
+        lv.live_scan(s, collector, client, clock=lambda: NOW)
+        old_oid = s["positions"]["TEST0USDT"]["stopOrder"]["orderId"]
+        client.calls.clear()
+
+        orig_place = client.place_stop_market
+        def reject_duplicate_stop(symbol, side, stop_price, tick, client_order_id=None):
+            if any(o["symbol"] == symbol for o in client.open_orders):
+                client.calls.append(("PLACE_STOP_4130", symbol, side))
+                raise bl.BinanceAPIError(400, -4130, "Existing closePosition stop")
+            return orig_place(symbol, side, stop_price, tick, client_order_id=client_order_id)
+        client.place_stop_market = reject_duplicate_stop
+
+        q_up = quote("TEST0USDT", "LONG", timestamp=NOW + 60000)
+        q_up.update(bid=112.0, ask=112.01, mark=112.0, atr=1.0)
+        collector.overrides["TEST0USDT"] = q_up
+        res = lv.live_scan(s, collector, client, clock=lambda: NOW + 60000)
+        self.assertEqual([c[0] for c in client.calls], ["PLACE_STOP_4130", "CANCEL_STOP", "PLACE_STOP"])
+        self.assertEqual(client.calls[1][2], old_oid)
+        self.assertTrue(s["positions"]["TEST0USDT"]["structureExit"]["stopMoved"])
+        self.assertAlmostEqual(s["positions"]["TEST0USDT"]["stop"], 108.0)
+        self.assertTrue(any(e["type"] == "STOP_ADJUSTED" for e in res["events"]))
+
     def test_live_feishu_card_uses_orange_header_and_live_label(self):
         s = self._live_state(max_capital=500.0)
         ev = dict(id="ev-1", accountId=s["accountId"], mode=lv.LIVE_MODE, portfolioVersion=lv.LIVE_VERSION,

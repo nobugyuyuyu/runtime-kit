@@ -399,13 +399,34 @@ def _replace_live_stop(state, client, p, q, new_stop, wallet_balance, margin_bal
     if dry_run:
         new_ref = dict(kind="DRY_RUN", orderId="dry-run-stop-adj", stopPrice=new_stop)
     else:
-        # Place NEW protective stop FIRST so position is NEVER uncovered, then cancel old stop.
-        new_ref = _place_stop_with_retry(client, sym, p["side"], new_stop, p["instrument"]["tick"], attempts=2)
-        if old_ref and old_ref.get("orderId") != new_ref.get("orderId"):
-            try:
+        # Prefer placing NEW stop before cancelling old; if Binance rejects with -4130
+        # (only one closePosition=true STOP_MARKET allowed per direction), cancel old first
+        # and immediately place the new tighter stop.
+        try:
+            new_ref = _place_stop_with_retry(client, sym, p["side"], new_stop, p["instrument"]["tick"], attempts=1)
+            if old_ref and old_ref.get("orderId") != new_ref.get("orderId"):
+                try:
+                    client.cancel_stop(sym, old_ref)
+                except Exception:
+                    pass
+        except bl.BinanceAPIError as exc:
+            if exc.code != -4130:
+                raise
+            if old_ref:
                 client.cancel_stop(sym, old_ref)
+            else:
+                client.cancel_all_symbol_stops(sym)
+            try:
+                new_ref = _place_stop_with_retry(client, sym, p["side"], new_stop, p["instrument"]["tick"], attempts=3)
             except Exception:
-                pass
+                # Best-effort restore old stop so position is never left uncovered!
+                if old_stop:
+                    try:
+                        restored = _place_stop_with_retry(client, sym, p["side"], old_stop, p["instrument"]["tick"], attempts=2)
+                        p["stopOrder"] = dict(kind=restored["kind"], orderId=restored["orderId"], stopPrice=restored["stopPrice"])
+                    except Exception:
+                        pass
+                raise
     p["stop"] = new_ref["stopPrice"]
     p["stopOrder"] = dict(kind=new_ref["kind"], orderId=new_ref["orderId"], stopPrice=new_ref["stopPrice"])
     p["structureExit"]["stopMoved"] = True
