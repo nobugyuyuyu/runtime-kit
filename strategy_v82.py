@@ -69,6 +69,7 @@ EVENT_ARCHIVES = 16
 EVENT_ARCHIVE_BYTES = 1024 * 1024
 MIN_FREE_BYTES = 128 * 1024 * 1024
 MIN_QUOTE_VOLUME_24H = 5000000.0
+MAX_STOP_FRACTION = 0.15
 
 
 class StorageFull(OSError):
@@ -244,8 +245,12 @@ def signal_for(state, q, timestamp, change_pct=None):
         executable = q["bid"] if d > 0 else q["ask"]
         if not (d * (c["close"] - q["ema4h"]) > 0 and d * (executable - q["ema4h"]) > 0):
             failed.append("4H_EMA20_NOT_ALIGNED")
-        if abs(fill_at(side, q) - c["close"]) > RULES["entryAtr"] * q["atr"]:
+        entry_est = fill_at(side, q)
+        if abs(entry_est - c["close"]) > RULES["entryAtr"] * q["atr"]:
             failed.append("PRICE_TOO_FAR_FROM_TRIGGER")
+        if (MAX_STOP_FRACTION is not None
+                and max(RULES["stopAtr"] * q["atr"], RULES["stopFraction"] * entry_est) / entry_est > MAX_STOP_FRACTION):
+            failed.append("INITIAL_STOP_TOO_WIDE")
         level = q["priorHigh"] if d > 0 else q["priorLow"]
         if not (d * (c["close"] - level) > 0 and d * (executable - level) > 0):
             failed.append("NO_10D_DONCHIAN_BREAKOUT")

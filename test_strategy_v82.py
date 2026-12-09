@@ -1099,6 +1099,17 @@ class StrategyV91Tests(unittest.TestCase):
         self.assertIn("CARRYUSDT", s["positions"])
         self.assertNotIn("CROWDUSDT", s["positions"])
 
+    def test_v91_blocks_wide_initial_stop_above_15_percent(self):
+        s, q = account(), quote(side="LONG")
+        # 2.5 * atr=5.5 -> 13.75% <= 15% passes
+        q["atr"] = 5.5
+        self.assertEqual(v.signal_for(s, q, NOW)["side"], "LONG")
+        # 2.5 * atr=7.0 -> 17.5% > 15% blocked (STABLE-like wide-ATR filter)
+        q["atr"] = 7.0
+        res = v.signal_for(s, q, NOW)
+        self.assertIsNone(res["side"])
+        self.assertIn("INITIAL_STOP_TOO_WIDE", res["reasons"]["LONG"]["breakout"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
