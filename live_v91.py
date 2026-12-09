@@ -33,9 +33,12 @@ LIVE_VERSION = "V9.1-live"
 LIVE_MODE = "LIVE_REAL_MONEY"
 
 
-def new_live_state(timestamp, max_capital=500.0):
-    if not v.finite(max_capital) or max_capital <= 0:
-        raise ValueError("max_capital must be positive")
+def new_live_state(timestamp, max_capital=500.0, initial_balance=None):
+    if max_capital is not None and (not v.finite(max_capital) or max_capital <= 0):
+        raise ValueError("max_capital must be positive or None")
+    init_bal = float(initial_balance if initial_balance is not None else (max_capital if max_capital is not None else 500.0))
+    if not v.finite(init_bal) or init_bal <= 0:
+        raise ValueError("initial_balance must be positive")
     return dict(
         schema=LIVE_SCHEMA,
         mode=LIVE_MODE,
@@ -43,9 +46,9 @@ def new_live_state(timestamp, max_capital=500.0):
         portfolioVersion=LIVE_VERSION,
         portfolioRules=copy.deepcopy(v.RULES),
         exitVariant=v.EXIT_VARIANT,
-        maxCapital=float(max_capital),
-        initialBalance=float(max_capital),
-        balance=float(max_capital),
+        maxCapital=None if max_capital is None else float(max_capital),
+        initialBalance=init_bal,
+        balance=init_bal,
         startedAt=timestamp,
         strategyV7EnabledAt=timestamp,
         runStatus="PAUSED",
@@ -70,7 +73,8 @@ def validate_live_state(state):
             or state.get("portfolioRules") != v.RULES
             or state.get("exitVariant") != v.EXIT_VARIANT):
         raise ValueError("Not this V9.1 LIVE ledger; refusing conversion or changed rules")
-    if not v.finite(state.get("maxCapital")) or state["maxCapital"] <= 0:
+    mc = state.get("maxCapital")
+    if mc is not None and (not v.finite(mc) or mc <= 0):
         raise ValueError("Invalid maxCapital")
     if state.get("runStatus") not in ("PAUSED", "RUNNING"):
         raise ValueError("Invalid runStatus")
@@ -93,9 +97,9 @@ def init_live_account(root, max_capital=500.0, timestamp=None):
 
 
 def effective_capital(state, wallet_balance, equity):
-    """Cap sizing capital by min(wallet_balance, equity, state['maxCapital'])."""
-    vals = [x for x in (wallet_balance, equity, state["maxCapital"]) if v.finite(x)]
-    return min(vals) if vals else 0.0
+    """Size capital by min(wallet_balance, equity), optionally capped by state['maxCapital']."""
+    vals = [x for x in (wallet_balance, equity, state.get("maxCapital")) if v.finite(x)]
+    return max(0.0, min(vals)) if vals else 0.0
 
 
 def _exchange_stop_exists(symbol, open_orders, open_algos, expected_stop_id=None):
@@ -594,11 +598,10 @@ def live_scan(state, collector, client, clock=v.now_ms, stopped=lambda: False, d
                 cand["blockers"] = blockers
                 if blockers or not setup["side"]:
                     continue
-                # Size against capped capital = min(wallet_bal, margin_bal, maxCapital)
+                # Size against min(wallet_bal, equity), optionally capped by maxCapital (None = natural compounding)
+                mc = state.get("maxCapital")
                 cap_state = copy.deepcopy(state)
-                capped = effective_capital(state, wallet_bal, margin_bal)
-                cap_state["balance"] = capped
-                # Adjust mark-to-market so totals()["equity"] doesn't exceed capped capital
+                cap_state["balance"] = min(wallet_bal, mc) if v.finite(mc) else wallet_bal
                 order = v.size_order(cap_state, q, setup, quotes, clock())
                 if order is None:
                     continue
@@ -747,7 +750,8 @@ def main(argv=None):
     if args.command == "preflight":
         print(json.dumps(preflight(args.config), indent=2, ensure_ascii=False))
     elif args.command == "init":
-        st = init_live_account(args.data_dir, max_capital=args.max_capital)
+        mc = None if (args.max_capital is not None and args.max_capital <= 0) else args.max_capital
+        st = init_live_account(args.data_dir, max_capital=mc)
         print(json.dumps(dict(accountId=st["accountId"], maxCapital=st["maxCapital"], dir=str(args.data_dir)), indent=2))
     elif args.command == "run":
         if not args.i_understand_real_money:

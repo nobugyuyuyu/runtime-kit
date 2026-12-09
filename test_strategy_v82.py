@@ -29,6 +29,7 @@ def quote(symbol="TEST0USDT", side="LONG", timestamp=NOW):
                 mark=99.77 if short else 100.23, spread=0.0004, atr=1, volumeRatio=2,
                 fundingRate=0.0, changePct=-5.0 if short else 5.0,
                 ema4h=100.5 if short else 99.5,
+                ema1d=100.5 if short else 99.5,
                 priorHigh=104 if short else 100,
                 priorLow=100 if short else 96,
                 exitHigh=106 if short else 105,
@@ -522,7 +523,7 @@ class CollectorTests(unittest.TestCase):
         if endpoint == "premiumIndex":
             return dict(symbol=symbol, time=NOW, markPrice="100", lastFundingRate="-0.0001")
         if endpoint == "klines":
-            interval = {"4h": v.FOUR_HOUR_BAR, "1h": v.BAR}[params["interval"]]
+            interval = {"1d": v.DAY_BAR, "4h": v.FOUR_HOUR_BAR, "1h": v.BAR}[params["interval"]]
             count = 250 if params["interval"] == "1h" else 65
             return self.raw_bars(interval, count)
         if endpoint == "fundingRate":
@@ -775,6 +776,35 @@ class StrategyV83Tests(unittest.TestCase):
             res_dc = v.signal_for(s, bad_dc, NOW)
             self.assertIsNone(res_dc["side"])
             self.assertIn("NO_10D_DONCHIAN_BREAKOUT", res_dc["reasons"][side]["breakout"])
+
+    def test_1d_ema50_alignment_blocks_countertrend_bounces_and_missing_history(self):
+        for side in ("LONG", "SHORT"):
+            s, q = account(), quote(side=side)
+            self.assertEqual(v.signal_for(s, q, NOW)["side"], side)
+            bad_1d = copy.deepcopy(q)
+            bad_1d["ema1d"] = 105 if side == "LONG" else 95
+            res = v.signal_for(s, bad_1d, NOW)
+            self.assertIsNone(res["side"])
+            self.assertIn("1D_EMA50_NOT_ALIGNED", res["reasons"][side]["breakout"])
+            missing_1d = copy.deepcopy(q)
+            missing_1d["ema1d"] = None
+            res_missing = v.signal_for(s, missing_1d, NOW)
+            self.assertIsNone(res_missing["side"])
+            self.assertIn("1D_EMA50_NOT_ALIGNED", res_missing["reasons"][side]["breakout"])
+
+    def test_collector_handles_short_1d_history_gracefully(self):
+        def fetch(endpoint, params):
+            raw = CollectorTests().fetcher(endpoint, params)
+            if endpoint == "klines" and params["interval"] == "1d":
+                return raw[-20:]  # newly listed coin with <50 daily bars
+            return raw
+        c = v.BinancePublic(clock=lambda: NOW, fetch=fetch)
+        try:
+            q = c.quote("NEWUSDT", I)
+            self.assertIsNone(q["ema1d"])
+            self.assertEqual(q["ema4h"], 100)
+        finally:
+            c.close()
 
     def test_breakout_lookback_uses_240_closed_1h_bars_and_exit_uses_120(self):
         def fetch(endpoint, params):

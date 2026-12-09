@@ -235,6 +235,19 @@ class LiveV91OrchestratorTests(unittest.TestCase):
         self.assertAlmostEqual(s["positions"]["TEST0USDT"]["stop"], 108.0)
         self.assertTrue(any(e["type"] == "STOP_ADJUSTED" for e in res["events"]))
 
+    def test_compounding_mode_when_max_capital_is_none(self):
+        s = self._live_state(max_capital=None)
+        lv.validate_live_state(s)
+        self.assertIsNone(s["maxCapital"])
+        client = FakeBinanceLiveClient(wallet=1000.0, margin=1100.0)
+        collector = FakeCollector(["TEST0USDT"])
+        res = lv.live_scan(s, collector, client, clock=lambda: NOW)
+        self.assertEqual(res["summary"]["status"], "ok")
+        # Natural compounding uses min(wallet=1000, equity=1100) = 1000 -> plannedRisk = 15.0 U
+        self.assertAlmostEqual(res["events"][0]["plannedRisk"], 15.0)
+        # In drawdown (wallet=1000, floating=-100 -> equity=900), effective_capital = 900 without double-counting
+        self.assertAlmostEqual(lv.effective_capital(s, 1000.0, 900.0), 900.0)
+
     def test_live_feishu_card_uses_orange_header_and_live_label(self):
         s = self._live_state(max_capital=500.0)
         ev = dict(id="ev-1", accountId=s["accountId"], mode=lv.LIVE_MODE, portfolioVersion=lv.LIVE_VERSION,

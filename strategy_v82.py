@@ -45,6 +45,7 @@ INITIAL_BALANCE = 500.0
 HOUR_BAR = 3600000
 BAR = HOUR_BAR
 FOUR_HOUR_BAR = 4 * HOUR_BAR
+DAY_BAR = 24 * HOUR_BAR
 FEE, SLIP = 0.0005, 0.0003
 RULES = dict(version=VERSION, maxPositions=None, maxSameSide=None,
              timeframe="1h", rankSize=25, rankVolumeSize=35, rankVolumeMinAbsChangePct=0.0,
@@ -70,6 +71,7 @@ EVENT_ARCHIVE_BYTES = 1024 * 1024
 MIN_FREE_BYTES = 128 * 1024 * 1024
 MIN_QUOTE_VOLUME_24H = 5000000.0
 MAX_STOP_FRACTION = 0.15
+DAILY_EMA_PERIOD = 50
 
 
 class StorageFull(OSError):
@@ -245,6 +247,10 @@ def signal_for(state, q, timestamp, change_pct=None):
         executable = q["bid"] if d > 0 else q["ask"]
         if not (d * (c["close"] - q["ema4h"]) > 0 and d * (executable - q["ema4h"]) > 0):
             failed.append("4H_EMA20_NOT_ALIGNED")
+        if DAILY_EMA_PERIOD is not None:
+            ema1d = q.get("ema1d")
+            if not (finite(ema1d) and ema1d > 0 and d * (c["close"] - ema1d) > 0 and d * (executable - ema1d) > 0):
+                failed.append("1D_EMA50_NOT_ALIGNED")
         entry_est = fill_at(side, q)
         if abs(entry_est - c["close"]) > RULES["entryAtr"] * q["atr"]:
             failed.append("PRICE_TOO_FAR_FROM_TRIGGER")
@@ -1102,7 +1108,8 @@ class BinancePublic:
         requests = dict(time=("time", {}), book=("ticker/bookTicker", dict(symbol=symbol)),
                         premium=("premiumIndex", dict(symbol=symbol)),
                         one_hour=("klines", dict(symbol=symbol, interval="1h", limit=260)),
-                        four_hour=("klines", dict(symbol=symbol, interval="4h", limit=100)))
+                        four_hour=("klines", dict(symbol=symbol, interval="4h", limit=100)),
+                        one_day=("klines", dict(symbol=symbol, interval="1d", limit=99)))
         if position:
             requests["funding"] = ("fundingRate", dict(symbol=symbol, startTime=int(position["lastFundingTime"] + 1), limit=1000))
         raw = self.bundle(requests)
@@ -1120,13 +1127,20 @@ class BinancePublic:
         exit_lookback = RULES["exitBars"]
         one_hour = closed_candles(raw["one_hour"], timestamp, BAR, min_bars=lookback + 1)
         four_hour = closed_candles(raw["four_hour"], timestamp, FOUR_HOUR_BAR, min_bars=60)
+        ema1d = None
+        if DAILY_EMA_PERIOD is not None and "one_day" in raw:
+            try:
+                one_day = closed_candles(raw["one_day"], timestamp, DAY_BAR, min_bars=DAILY_EMA_PERIOD)
+                ema1d = ema([b["close"] for b in one_day], DAILY_EMA_PERIOD)
+            except ValueError:
+                ema1d = None
         c1 = [b["close"] for b in one_hour]
         c4 = [b["close"] for b in four_hour]
         mean_volume = sum(b["volume"] for b in one_hour[-13:-1]) / 12
         if mean_volume <= 0:
             raise ValueError("No baseline trading volume")
         q.update(spread=(q["ask"] - q["bid"]) / q["mark"], candle=one_hour[-1], atr=atr(four_hour),
-                 ema4h=ema(c4, 20),
+                 ema4h=ema(c4, 20), ema1d=ema1d,
                  pullback=dict(candle=one_hour[-2], priorCandle=one_hour[-3], ema=ema(c1[:-1], 20)),
                  priorHigh=max(b["high"] for b in one_hour[-lookback - 1:-1]),
                  priorLow=min(b["low"] for b in one_hour[-lookback - 1:-1]),
